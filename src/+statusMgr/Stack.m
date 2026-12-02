@@ -45,6 +45,10 @@ classdef Stack < statusMgr.internal.StackInterface
     end
 
     properties (Access = private, Transient)
+        CancellationStatuses (1,:) statusMgr.Status = statusMgr.Status.empty(1,0)
+        CancellationIds (1,:) string = string.empty(1,0)
+        LastCheckpointTick = []
+        LastProgressTick = []
         FutureMonitorResources (1,:) struct = struct( ...
             "StatusID", {}, ...
             "PollTimer", {}, ...
@@ -214,6 +218,9 @@ classdef Stack < statusMgr.internal.StackInterface
             idx = find(contains(message, "matlab.unittest"), 1);
             message(idx:end) = [];
             message = strjoin(message, newline);
+            if string(err.identifier) == "statusMgr:cancelled"
+                message = messageShort;
+            end
 
             if nargout < 2
                 nvp.CreateCleanupObj = false;
@@ -631,13 +638,19 @@ classdef Stack < statusMgr.internal.StackInterface
             if passStatusFirst
                 fcnArgs = [{status}, fcnArgs];
             end
+            cancellationScope = onCleanup.empty(1,0);
+            if passStatusFirst
+                cancellationScope = obj.withCancellation(status);
+            end
             varargout = cell(1, nargout);
             failure = [];
             try
+                obj.checkpoint();
                 [varargout{:}] = fcnHandle(fcnArgs{:});
             catch cause
                 failure = cause;
             end
+            delete(cancellationScope);
 
             warningMsg = "";
             if options.CatchWarnings
@@ -717,6 +730,75 @@ classdef Stack < statusMgr.internal.StackInterface
             end
             if ~isempty(failure)
                 obj.addError(failure);
+            end
+        end
+    end
+
+    methods
+        function cleanup = withCancellation(obj,status)
+            %WITHCANCELLATION Bind a status to checkpoints in this scope.
+            arguments
+                obj (1,1) statusMgr.Stack
+                status (1,1) statusMgr.Status
+            end
+            id = statusMgr.util.uuid();
+            obj.CancellationStatuses(end+1) = status;
+            obj.CancellationIds(end+1) = id;
+            route = statusMgr.util.StatusManager.withStack(obj);
+            cleanup = onCleanup(@release);
+
+            function release()
+                if isvalid(obj)
+                    keep = obj.CancellationIds ~= id;
+                    obj.CancellationIds = obj.CancellationIds(keep);
+                    obj.CancellationStatuses = obj.CancellationStatuses(keep);
+                end
+                delete(route);
+            end
+        end
+
+        function checkpoint(obj)
+            %CHECKPOINT Yield to the UI and throw on cancellation.
+            if isempty(obj.CancellationStatuses)
+                return
+            end
+            status = obj.CancellationStatuses(end);
+            if ~isvalid(status)
+                error("statusMgr:cancelled","Operation was cancelled.");
+            end
+            status.throwIfComplete();
+            if isempty(obj.LastCheckpointTick) || toc(obj.LastCheckpointTick) >= 0.1
+                drawnow limitrate
+                if ~isvalid(obj) || ~isvalid(status)
+                    error("statusMgr:cancelled","Operation was cancelled.");
+                end
+                obj.LastCheckpointTick = tic;
+                status.throwIfComplete();
+            end
+        end
+
+        function report(obj,message,value)
+            %REPORT Update progress for the current operation.
+            arguments
+                obj (1,1) statusMgr.Stack
+                message (1,1) string
+                value (1,1) double = NaN
+            end
+            obj.checkpoint();
+            statuses = obj.Statuses;
+            index = find(ismember([statuses.Type], ...
+                [statusMgr.StatusType.Running,statusMgr.StatusType.RunningCancellable]) ...
+                & ~[statuses.IsComplete],1,"last");
+            if isempty(index)
+                return
+            end
+            if isnan(value) || value == 0 || value == 1 ...
+                    || isempty(obj.LastProgressTick) || toc(obj.LastProgressTick) >= 0.1
+                obj.updateStatus(statuses(index),Message=message,Value=value);
+                obj.checkpoint();
+                if isvalid(obj)
+                    obj.LastProgressTick = tic;
+                end
             end
         end
     end

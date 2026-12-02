@@ -132,7 +132,11 @@ classdef Popup < statusMgr.internal.view.StatusViewBase
         end % displayProgress
 
         function displayError(obj, status)
-            obj.popupAlert(status, "Error", "error");
+            if status.Identifier == "statusMgr:cancelled"
+                obj.popupAlert(status,"Operation cancelled","info");
+            else
+                obj.popupAlert(status, "Error", "error");
+            end
         end
 
         function displayWarning(obj, status)
