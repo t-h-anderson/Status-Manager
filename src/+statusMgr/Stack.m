@@ -860,6 +860,8 @@ classdef Stack < statusMgr.internal.StackInterface
             if ~isempty(obj.ProgressScope)
                 obj.ProgressScope.stage(message);
             end
+            % A stage boundary must bypass within-stage report throttling.
+            obj.LastProgressTick = [];
             obj.report(message,value);
             % Publish the new stage before entering a blocking API.
             drawnow

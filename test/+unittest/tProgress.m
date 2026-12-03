@@ -98,6 +98,17 @@ classdef tProgress < matlab.unittest.TestCase
             testCase.verifyEqual(stack.CurrentStatus.Value,0.25);
         end
 
+        function newStageBypassesReportThrottle(testCase)
+            stack = makeStack(testCase);
+            stack.addStatus("Running");
+            cleanup = stack.beginProgress();
+            testCase.addTeardown(@() delete(cleanup));
+            stack.report("Previous work",0.25);
+            stack.stage("New stage",0.5);
+            testCase.verifyTrue(startsWith(stack.CurrentStatus.Message,"New stage"));
+            testCase.verifyEqual(stack.CurrentStatus.Value,0.5);
+        end
+
         function errorReleasesTimerAndSavesStage(testCase)
             stack = makeStack(testCase);
             previousTimers = timerfindall(Name="Status Manager progress");
