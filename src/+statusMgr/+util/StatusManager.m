@@ -232,7 +232,15 @@ classdef StatusManager < handle
         end
 
         function report(message,value)
-            %REPORT Publish progress on the current diagnostics route.
+            %REPORT - Publish progress on the current status stack
+            %   REPORT(MESSAGE) displays MESSAGE with an activity indicator.
+            %   An active progress scope also adds elapsed seconds and counts
+            %   the report for the current stage.
+            %
+            %   REPORT(MESSAGE,VALUE) also sets stage progress from zero to
+            %   one. NaN displays an activity indicator.
+            %
+            %   See also beginProgress, stage, progressSummary
             arguments
                 message (1,1) string
                 value (1,1) double = NaN
@@ -240,6 +248,47 @@ classdef StatusManager < handle
             statusMgr.util.StatusManager.checkpoint();
             stack = statusMgr.util.StatusManager.currentStack();
             stack.report(message,value);
+        end
+
+        function cleanup = beginProgress()
+            %beginProgress - Start timing on the current status stack
+            %   CLEANUP = beginProgress() enables elapsed feedback and stage
+            %   timing on the current stack. Keep CLEANUP alive until work
+            %   finishes. Nested scopes on that stack share the outer scope.
+            %
+            %   See also statusMgr.Stack, stage, progressSummary
+            stack = statusMgr.util.StatusManager.currentStack();
+            cleanup = stack.beginProgress();
+        end
+
+        function stage(message,value)
+            %STAGE - Start a stage on the current status stack
+            %   STAGE(MESSAGE) starts a stage and displays an activity
+            %   indicator. An active progress scope records its timing.
+            %
+            %   STAGE(MESSAGE,VALUE) also sets progress within the stage from
+            %   zero to one. NaN displays an activity indicator.
+            %
+            %   See also beginProgress, report, progressSummary
+            arguments
+                message (1,1) string
+                value (1,1) double = NaN
+            end
+            statusMgr.util.StatusManager.checkpoint();
+            stack = statusMgr.util.StatusManager.currentStack();
+            stack.stage(message,value);
+        end
+
+        function records = progressSummary()
+            %progressSummary - Return timings from the current stack
+            %   RECORDS = progressSummary() returns the last completed
+            %   progress scope's Stage, Seconds, and Reports table on the
+            %   current stack. The table is empty before a scope completes.
+            %   No file is written automatically.
+            %
+            %   See also beginProgress, stage, writetable
+            stack = statusMgr.util.StatusManager.currentStack();
+            records = stack.progressSummary();
         end
 
         function rethrowCancellation(cause)

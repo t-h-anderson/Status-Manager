@@ -49,6 +49,9 @@ classdef Stack < statusMgr.internal.StackInterface
         CancellationIds (1,:) string = string.empty(1,0)
         LastCheckpointTick = []
         LastProgressTick = []
+        ProgressScope = []
+        ProgressRecords = table(strings(0,1),zeros(0,1),zeros(0,1), ...
+            VariableNames=["Stage","Seconds","Reports"])
         FutureMonitorResources (1,:) struct = struct( ...
             "StatusID", {}, ...
             "PollTimer", {}, ...
@@ -71,6 +74,10 @@ classdef Stack < statusMgr.internal.StackInterface
         end
 
         function delete(obj)
+            if ~isempty(obj.ProgressScope)
+                delete(obj.ProgressScope);
+                obj.ProgressScope = [];
+            end
             obj.cleanupFutureMonitorResources();
             if ~isempty(obj.StatusListeners)
                 delete(obj.StatusListeners);
@@ -778,13 +785,25 @@ classdef Stack < statusMgr.internal.StackInterface
         end
 
         function report(obj,message,value)
-            %REPORT Update progress for the current operation.
+            %REPORT - Update progress for the current operation
+            %   REPORT(OBJ,MESSAGE) displays MESSAGE on stack OBJ with an
+            %   activity indicator. An active progress scope also appends
+            %   elapsed seconds and counts the report for the current stage.
+            %
+            %   REPORT(OBJ,MESSAGE,VALUE) also sets stage progress from zero
+            %   to one. NaN displays an activity indicator. Updates remain
+            %   throttled and check for cancellation.
+            %
+            %   See also beginProgress, stage, progressSummary
             arguments
                 obj (1,1) statusMgr.Stack
                 message (1,1) string
                 value (1,1) double = NaN
             end
             obj.checkpoint();
+            if ~isempty(obj.ProgressScope)
+                message = obj.ProgressScope.report(message,value);
+            end
             statuses = obj.Statuses;
             index = find(ismember([statuses.Type], ...
                 [statusMgr.StatusType.Running,statusMgr.StatusType.RunningCancellable]) ...
@@ -799,6 +818,80 @@ classdef Stack < statusMgr.internal.StackInterface
                 if isvalid(obj)
                     obj.LastProgressTick = tic;
                 end
+            end
+        end
+    end
+
+    methods
+        function cleanup = beginProgress(obj)
+            %beginProgress - Start elapsed feedback and stage timing
+            %   CLEANUP = beginProgress(OBJ) starts a progress scope on the
+            %   stack OBJ. Keep CLEANUP alive until work finishes. Nested
+            %   scopes share the outer scope's elapsed time and records.
+            %   Cleanup stops the timer and saves timings even after errors
+            %   or cancellation. No timer is started without a running status.
+            %
+            %   See also stage, report, progressSummary
+            cleanup = onCleanup.empty(1,0);
+            if ~isempty(obj.ProgressScope)
+                return
+            end
+            scope = statusMgr.internal.ProgressScope(obj);
+            obj.ProgressScope = scope;
+            cleanup = onCleanup(@() obj.finishProgress(scope));
+        end
+
+        function stage(obj,message,value)
+            %STAGE - Start a named processing stage
+            %   STAGE(OBJ,MESSAGE) starts a stage on stack OBJ and displays an
+            %   activity indicator. An active progress scope records timing
+            %   under the first line of MESSAGE.
+            %
+            %   STAGE(OBJ,MESSAGE,VALUE) also sets progress within the stage
+            %   from zero to one. NaN displays an activity indicator.
+            %
+            %   See also beginProgress, report, progressSummary
+            arguments
+                obj (1,1) statusMgr.Stack
+                message (1,1) string
+                value (1,1) double = NaN
+            end
+            obj.checkpoint();
+            if ~isempty(obj.ProgressScope)
+                obj.ProgressScope.stage(message);
+            end
+            obj.report(message,value);
+            % Publish the new stage before entering a blocking API.
+            drawnow
+            if ~isvalid(obj)
+                error("statusMgr:cancelled","Operation was cancelled.");
+            end
+            obj.checkpoint();
+        end
+
+        function records = progressSummary(obj)
+            %progressSummary - Return the last completed scope's timings
+            %   RECORDS = progressSummary(OBJ) returns a table of Stage,
+            %   Seconds, and Reports from the last completed scope on stack
+            %   OBJ. Before a scope completes, the table is empty. Timings
+            %   include profiler overhead when MATLAB profiling is enabled.
+            %   Records are kept in memory; use WRITETABLE to save them.
+            %
+            %   See also beginProgress, stage, writetable
+            records = obj.ProgressRecords;
+        end
+    end
+
+    methods (Access = private)
+        function finishProgress(obj,scope)
+            %finishProgress - Save timings and release the owned scope
+            if isvalid(obj) && ~isempty(obj.ProgressScope) ...
+                    && obj.ProgressScope == scope
+                obj.ProgressRecords = scope.finish();
+                obj.ProgressScope = [];
+            end
+            if isvalid(scope)
+                delete(scope);
             end
         end
     end
