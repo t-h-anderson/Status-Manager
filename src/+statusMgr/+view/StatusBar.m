@@ -377,7 +377,7 @@ classdef StatusBar < statusMgr.internal.view.StatusViewBase
         end
 
         function displayRunning(obj, status, cancellable)
-            obj.present(status.Message, obj.InfoColor, true, status.Value, cancellable, false, false, "");
+            obj.present(obj.displayMessage(status), obj.InfoColor, true, status.Value, cancellable, false, false, "");
         end
 
         function displayError(obj, status)

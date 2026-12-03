@@ -40,11 +40,23 @@ classdef Stack < statusMgr.internal.StackInterface
         SuppressedIdentifiers (1,:) string = string.empty(1,0)
     end
 
+    properties
+        ElapsedIdentifiers (1,:) string = string.empty(1,0) % Display elapsed time for these identifier patterns
+    end
+
     properties (Hidden)
         ID
     end
 
     properties (Access = private, Transient)
+        CancellationStatuses (1,:) statusMgr.Status = statusMgr.Status.empty(1,0)
+        CancellationIds (1,:) string = string.empty(1,0)
+        LastCheckpointTick = []
+        LastProgressTick = []
+        TimingRecords (1,:) struct = struct("ID",{},"Identifier",{}, ...
+            "Type",{},"Started",{},"Seconds",{},"IsComplete",{}, ...
+            "Status",{},"Listener",{})
+        ElapsedTimer = []
         FutureMonitorResources (1,:) struct = struct( ...
             "StatusID", {}, ...
             "PollTimer", {}, ...
@@ -67,6 +79,11 @@ classdef Stack < statusMgr.internal.StackInterface
         end
 
         function delete(obj)
+            obj.stopElapsedTimer();
+            for index = 1:numel(obj.TimingRecords)
+                delete(obj.TimingRecords(index).Listener);
+            end
+            obj.TimingRecords = obj.TimingRecords([]);
             obj.cleanupFutureMonitorResources();
             if ~isempty(obj.StatusListeners)
                 delete(obj.StatusListeners);
@@ -81,6 +98,12 @@ classdef Stack < statusMgr.internal.StackInterface
     end
 
     methods % get/set
+        function set.ElapsedIdentifiers(obj,value)
+            obj.ElapsedIdentifiers = value;
+            obj.syncElapsedTimer();
+            obj.refreshElapsed(true);
+        end
+
 
         % Ensure there is always an idle status
         function val = get.Statuses(obj)
@@ -214,6 +237,9 @@ classdef Stack < statusMgr.internal.StackInterface
             idx = find(contains(message, "matlab.unittest"), 1);
             message(idx:end) = [];
             message = strjoin(message, newline);
+            if string(err.identifier) == "statusMgr:cancelled"
+                message = messageShort;
+            end
 
             if nargout < 2
                 nvp.CreateCleanupObj = false;
@@ -318,6 +344,9 @@ classdef Stack < statusMgr.internal.StackInterface
                 end
 
                 toComplete = obj.Statuses(matchingIdx);
+                for timingIndex = 1:numel(toComplete)
+                    obj.finishTiming(toComplete(timingIndex).ID);
+                end
                 obj.Statuses(matchingIdx) = [];
                 % StatusListeners is kept parallel to Statuses by
                 % attachStatus; drop the matching slots in lockstep.
@@ -631,13 +660,19 @@ classdef Stack < statusMgr.internal.StackInterface
             if passStatusFirst
                 fcnArgs = [{status}, fcnArgs];
             end
+            cancellationScope = onCleanup.empty(1,0);
+            if passStatusFirst
+                cancellationScope = obj.withCancellation(status);
+            end
             varargout = cell(1, nargout);
             failure = [];
             try
+                obj.checkpoint();
                 [varargout{:}] = fcnHandle(fcnArgs{:});
             catch cause
                 failure = cause;
             end
+            delete(cancellationScope);
 
             warningMsg = "";
             if options.CatchWarnings
@@ -717,6 +752,259 @@ classdef Stack < statusMgr.internal.StackInterface
             end
             if ~isempty(failure)
                 obj.addError(failure);
+            end
+        end
+    end
+
+    methods
+        function cleanup = withCancellation(obj,status)
+            %WITHCANCELLATION Bind a status to checkpoints in this scope.
+            arguments
+                obj (1,1) statusMgr.Stack
+                status (1,1) statusMgr.Status
+            end
+            id = statusMgr.util.uuid();
+            obj.CancellationStatuses(end+1) = status;
+            obj.CancellationIds(end+1) = id;
+            route = statusMgr.util.StatusManager.withStack(obj);
+            cleanup = onCleanup(@release);
+
+            function release()
+                if isvalid(obj)
+                    keep = obj.CancellationIds ~= id;
+                    obj.CancellationIds = obj.CancellationIds(keep);
+                    obj.CancellationStatuses = obj.CancellationStatuses(keep);
+                end
+                delete(route);
+            end
+        end
+
+        function checkpoint(obj)
+            %CHECKPOINT Yield to the UI and throw on enclosing cancellation.
+            if isempty(obj.CancellationStatuses)
+                return
+            end
+            obj.checkCancellation();
+            if isempty(obj.LastCheckpointTick) || toc(obj.LastCheckpointTick) >= 0.1
+                drawnow limitrate
+                if ~isvalid(obj)
+                    error("statusMgr:cancelled","Operation was cancelled.");
+                end
+                obj.LastCheckpointTick = tic;
+                obj.checkCancellation();
+            end
+        end
+
+        function report(obj,message,value)
+            %REPORT - Update progress for the current running status
+            %   REPORT(OBJ,MESSAGE) displays MESSAGE on stack OBJ with an
+            %   activity indicator and checks enclosing cancellation scopes.
+            %
+            %   REPORT(OBJ,MESSAGE,VALUE) also sets progress from zero to one.
+            %   NaN displays an activity indicator. Updates remain throttled.
+            %
+            %   See also timings, timeSpent, withCancellation
+            arguments
+                obj (1,1) statusMgr.Stack
+                message (1,1) string
+                value (1,1) double = NaN
+            end
+            obj.checkpoint();
+            statuses = obj.Statuses;
+            index = find(ismember([statuses.Type], ...
+                [statusMgr.StatusType.Running,statusMgr.StatusType.RunningCancellable]) ...
+                & ~[statuses.IsComplete],1,"last");
+            if isempty(index)
+                return
+            end
+            if isnan(value) || value == 0 || value == 1 ...
+                    || isempty(obj.LastProgressTick) || toc(obj.LastProgressTick) >= 0.1
+                obj.updateStatus(statuses(index),Message=message,Value=value);
+                obj.checkpoint();
+                if isvalid(obj)
+                    obj.LastProgressTick = tic;
+                end
+            end
+        end
+    end
+
+    methods
+        function records = timings(obj,nvp)
+            %TIMINGS - Query running status lifetimes on this stack
+            %   RECORDS = TIMINGS(OBJ) returns ID, Identifier, Type, Seconds,
+            %   and IsComplete for running statuses attached to stack OBJ.
+            %   Active statuses include their current elapsed seconds.
+            %
+            %   RECORDS = TIMINGS(OBJ,Identifier=IDENTIFIER,Type=TYPE) selects
+            %   exact identifiers and types. Each filter accepts a vector.
+            %   Omitting a filter selects all recorded identifiers or both
+            %   Running and RunningCancellable. No matches give an empty table.
+            %
+            %   See also timeSpent, clearTimings
+            arguments
+                obj (1,1) statusMgr.Stack
+                nvp.Identifier (1,:) string = string.empty(1,0)
+                nvp.Type (1,:) statusMgr.StatusType = ...
+                    [statusMgr.StatusType.Running,statusMgr.StatusType.RunningCancellable]
+            end
+            rows = obj.TimingRecords;
+            keep = ismember([rows.Type],nvp.Type);
+            if ~isempty(nvp.Identifier)
+                keep = keep & ismember(string({rows.Identifier}),nvp.Identifier);
+            end
+            rows = rows(keep);
+            seconds = reshape([rows.Seconds],[],1);
+            for index = 1:numel(rows)
+                if ~rows(index).IsComplete
+                    seconds(index) = toc(rows(index).Started);
+                end
+            end
+            types = reshape([rows.Type],[],1);
+            if isempty(types)
+                types = statusMgr.StatusType.empty(0,1);
+            end
+            records = table(reshape(string({rows.ID}),[],1), ...
+                reshape(string({rows.Identifier}),[],1),types,seconds, ...
+                reshape(logical([rows.IsComplete]),[],1), ...
+                VariableNames=["ID","Identifier","Type","Seconds","IsComplete"]);
+        end
+
+        function seconds = timeSpent(obj,nvp)
+            %timeSpent - Sum matching running status lifetimes in seconds
+            %   SECONDS = timeSpent(OBJ) sums recorded running lifetimes on
+            %   stack OBJ, including current elapsed time for active statuses.
+            %   Parent and child lifetimes can overlap and are both counted.
+            %
+            %   SECONDS = timeSpent(OBJ,Identifier=IDENTIFIER,Type=TYPE) selects
+            %   exact identifiers and types. No matches return zero.
+            %
+            %   See also timings, clearTimings
+            arguments
+                obj (1,1) statusMgr.Stack
+                nvp.Identifier (1,:) string = string.empty(1,0)
+                nvp.Type (1,:) statusMgr.StatusType = ...
+                    [statusMgr.StatusType.Running,statusMgr.StatusType.RunningCancellable]
+            end
+            records = obj.timings(Identifier=nvp.Identifier,Type=nvp.Type);
+            seconds = sum(records.Seconds);
+        end
+
+        function clearTimings(obj)
+            %clearTimings - Remove completed timing records
+            %   clearTimings(OBJ) clears completed history on stack OBJ.
+            %   Active lifetimes continue without resetting their clocks.
+            %
+            %   See also timings, timeSpent
+            obj.TimingRecords = obj.TimingRecords(~[obj.TimingRecords.IsComplete]);
+        end
+    end
+
+    methods (Hidden)
+        function message = elapsedMessage(obj,status)
+            %elapsedMessage - Format a running message without changing it
+            message = status.Message;
+            index = find(string({obj.TimingRecords.ID}) == status.ID,1);
+            if ~isempty(index) && ~obj.TimingRecords(index).IsComplete ...
+                    && obj.matchesElapsedIdentifier(status.Identifier)
+                message = message + newline + string(sprintf("Elapsed: %.0f s", ...
+                    toc(obj.TimingRecords(index).Started)));
+            end
+        end
+    end
+
+    methods (Access = private)
+        function checkCancellation(obj)
+            %checkCancellation - Honor every still-bound enclosing status
+            for status = obj.CancellationStatuses
+                if ~isvalid(status)
+                    error("statusMgr:cancelled","Operation was cancelled.");
+                end
+                status.throwIfComplete();
+            end
+        end
+
+        function startTiming(obj,status)
+            %startTiming - Record one incomplete running status per stack
+            if status.IsComplete || ~ismember(status.Type, ...
+                    [statusMgr.StatusType.Running,statusMgr.StatusType.RunningCancellable]) ...
+                    || any(string({obj.TimingRecords.ID}) == status.ID)
+                return
+            end
+            weakStack = matlab.lang.WeakReference(obj);
+            statusID = status.ID;
+            lis = addlistener(status,"IsComplete","PostSet", ...
+                @(~,~) statusMgr.Stack.finishTimingFromWeak(weakStack,statusID));
+            obj.TimingRecords(end+1) = struct("ID",status.ID, ...
+                "Identifier",status.Identifier,"Type",status.Type,"Started",tic, ...
+                "Seconds",0,"IsComplete",false,"Status",status,"Listener",lis);
+            obj.syncElapsedTimer();
+        end
+
+        function finishTiming(obj,statusID)
+            %finishTiming - Freeze the duration before completion callbacks
+            index = find(string({obj.TimingRecords.ID}) == statusID,1);
+            if isempty(index) || obj.TimingRecords(index).IsComplete
+                return
+            end
+            obj.TimingRecords(index).Seconds = toc(obj.TimingRecords(index).Started);
+            obj.TimingRecords(index).IsComplete = true;
+            delete(obj.TimingRecords(index).Listener);
+            obj.TimingRecords(index).Listener = [];
+            obj.TimingRecords(index).Status = [];
+            obj.syncElapsedTimer();
+        end
+
+        function tf = matchesElapsedIdentifier(obj,identifier)
+            %matchesElapsedIdentifier - Use the existing identifier globs
+            tf = false;
+            for pattern = obj.ElapsedIdentifiers
+                if statusMgr.util.globMatches(identifier,pattern)
+                    tf = true;
+                    return
+                end
+            end
+        end
+
+        function syncElapsedTimer(obj)
+            %syncElapsedTimer - Refresh only while a matching status is active
+            active = obj.TimingRecords(~[obj.TimingRecords.IsComplete]);
+            enabled = false;
+            for index = 1:numel(active)
+                enabled = enabled || obj.matchesElapsedIdentifier(active(index).Identifier);
+            end
+            if ~enabled
+                obj.stopElapsedTimer();
+            elseif isempty(obj.ElapsedTimer) || ~isvalid(obj.ElapsedTimer)
+                weakStack = matlab.lang.WeakReference(obj);
+                obj.ElapsedTimer = timer(ExecutionMode="fixedSpacing",Period=0.5, ...
+                    Name="Status Manager elapsed", ...
+                    TimerFcn=@(t,~) statusMgr.Stack.refreshElapsedFromWeak(t,weakStack));
+                start(obj.ElapsedTimer);
+            end
+        end
+
+        function stopElapsedTimer(obj)
+            %stopElapsedTimer - Release this stack's refresh timer
+            statusMgr.util.stopTimer(obj.ElapsedTimer);
+            obj.ElapsedTimer = [];
+        end
+
+        function refreshElapsed(obj,allActive)
+            %refreshElapsed - Ask display views to render fresh elapsed text
+            if nargin < 2
+                allActive = false;
+            end
+            active = obj.TimingRecords(~[obj.TimingRecords.IsComplete]);
+            for index = 1:numel(active)
+                status = active(index).Status;
+                if ~isvalid(obj)
+                    return
+                end
+                if isvalid(status) && ~status.IsComplete ...
+                        && (allActive || obj.matchesElapsedIdentifier(status.Identifier))
+                    notify(obj,"StatusUpdated",statusMgr.monitorable.StatusEventData( ...
+                        status,"Updated",IsElapsedRefresh=true));
+                end
             end
         end
     end
@@ -877,6 +1165,7 @@ classdef Stack < statusMgr.internal.StackInterface
             % of the whole listener bundle on every push/pop.
             obj.Statuses = [obj.Statuses, newStatus];
             obj.StatusListeners(end+1) = obj.makeCompletedListener(newStatus);
+            obj.startTiming(newStatus);
         end
 
         function progressSubscription = makeProgressSubscription(obj, status, progressQueue)
@@ -1003,6 +1292,22 @@ classdef Stack < statusMgr.internal.StackInterface
     end
 
     methods (Static, Hidden)
+        function finishTimingFromWeak(weakStack,statusID)
+            stack = weakStack.Handle;
+            if ~isempty(stack) && isvalid(stack)
+                stack.finishTiming(statusID);
+            end
+        end
+
+        function refreshElapsedFromWeak(t,weakStack)
+            stack = weakStack.Handle;
+            if isempty(stack) || ~isvalid(stack)
+                statusMgr.util.stopTimer(t);
+            else
+                stack.refreshElapsed();
+            end
+        end
+
 
         function onStatusCompletedFromWeak(weakStack, s, e)
             % Deref the WeakReference set up in makeCompletedListener and

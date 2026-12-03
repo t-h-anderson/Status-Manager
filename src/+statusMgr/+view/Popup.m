@@ -132,7 +132,11 @@ classdef Popup < statusMgr.internal.view.StatusViewBase
         end % displayProgress
 
         function displayError(obj, status)
-            obj.popupAlert(status, "Error", "error");
+            if status.Identifier == "statusMgr:cancelled"
+                obj.popupAlert(status,"Operation cancelled","info");
+            else
+                obj.popupAlert(status, "Error", "error");
+            end
         end
 
         function displayWarning(obj, status)
@@ -332,8 +336,9 @@ classdef Popup < statusMgr.internal.view.StatusViewBase
                 obj.ProgressDlg.Title = "Running";
             end
 
-            if ~strcmp(string([obj.ProgressDlg.Message]), status.Message)
-                obj.ProgressDlg.Message = status.Message;
+            message = obj.displayMessage(status);
+            if ~strcmp(string([obj.ProgressDlg.Message]), message)
+                obj.ProgressDlg.Message = message;
             end
 
             if obj.ProgressDlg.Cancelable ~= cancellable

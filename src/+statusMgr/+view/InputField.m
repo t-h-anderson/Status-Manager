@@ -128,7 +128,7 @@ classdef InputField < statusMgr.internal.view.StatusSinkViewBase
             obj.PromptLabel.Visible = "off";
             obj.OkButton.Visible = "off";
             obj.Field.Editable = "off";
-            obj.Field.Value = status.Message;
+            obj.Field.Value = obj.displayMessage(status);
         end
 
         function displayIdle(obj, ~)

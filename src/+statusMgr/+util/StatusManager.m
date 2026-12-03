@@ -218,6 +218,44 @@ classdef StatusManager < handle
             stack = statusMgr.util.StatusManager.make("Default", EnableCommandWindow=true);
         end
 
+        function checkpoint()
+            %CHECKPOINT Check cancellation on the current diagnostics route.
+            manager = statusMgr.util.StatusManager.instance("peek");
+            if isempty(manager) || ~isvalid(manager) || isempty(manager.Routes)
+                return
+            end
+            stack = manager.Routes{end};
+            if ~isvalid(stack)
+                error("statusMgr:cancelled","Operation was cancelled.");
+            end
+            stack.checkpoint();
+        end
+
+        function report(message,value)
+            %REPORT - Publish progress on the current status stack
+            %   REPORT(MESSAGE) displays MESSAGE with an activity indicator
+            %   and checks enclosing cancellation scopes.
+            %
+            %   REPORT(MESSAGE,VALUE) also sets progress from zero to one.
+            %   NaN displays an activity indicator.
+            %
+            %   See also statusMgr.Stack, checkpoint
+            arguments
+                message (1,1) string
+                value (1,1) double = NaN
+            end
+            statusMgr.util.StatusManager.checkpoint();
+            stack = statusMgr.util.StatusManager.currentStack();
+            stack.report(message,value);
+        end
+
+        function rethrowCancellation(cause)
+            %RETHROWCANCELLATION Let cancellation escape diagnostic catches.
+            if string(cause.identifier) == "statusMgr:cancelled"
+                rethrow(cause)
+            end
+        end
+
         function warning(identifier, message, varargin)
             %WARNING Publish a Warning status on the current route.
             %
