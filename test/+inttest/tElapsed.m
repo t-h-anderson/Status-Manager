@@ -22,6 +22,8 @@ classdef tElapsed < matlab.unittest.TestCase
             stack.updateStatus(status,Message="Next work");
             testCase.verifyTrue(startsWith(string(view.Field.Value),"Next work"));
             testCase.verifyEqual(status.Message,"Next work");
+            stack.ElapsedIdentifiers = string.empty(1,0);
+            testCase.verifyEqual(string(view.Field.Value),"Next work");
         end
 
         function unmatchedStatusUsesPlainDisplayButHasTiming(testCase)

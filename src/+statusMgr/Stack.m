@@ -101,6 +101,7 @@ classdef Stack < statusMgr.internal.StackInterface
         function set.ElapsedIdentifiers(obj,value)
             obj.ElapsedIdentifiers = value;
             obj.syncElapsedTimer();
+            obj.refreshElapsed(true);
         end
 
 
@@ -988,8 +989,11 @@ classdef Stack < statusMgr.internal.StackInterface
             obj.ElapsedTimer = [];
         end
 
-        function refreshElapsed(obj)
+        function refreshElapsed(obj,allActive)
             %refreshElapsed - Ask display views to render fresh elapsed text
+            if nargin < 2
+                allActive = false;
+            end
             active = obj.TimingRecords(~[obj.TimingRecords.IsComplete]);
             for index = 1:numel(active)
                 status = active(index).Status;
@@ -997,7 +1001,7 @@ classdef Stack < statusMgr.internal.StackInterface
                     return
                 end
                 if isvalid(status) && ~status.IsComplete ...
-                        && obj.matchesElapsedIdentifier(status.Identifier)
+                        && (allActive || obj.matchesElapsedIdentifier(status.Identifier))
                     notify(obj,"StatusUpdated",statusMgr.monitorable.StatusEventData( ...
                         status,"Updated",IsElapsedRefresh=true));
                 end
