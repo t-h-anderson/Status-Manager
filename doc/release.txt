@@ -1,3 +1,12 @@
+Update Version 1.7.0
+- Running and RunningCancellable statuses are timed automatically from addition to completion or removal
+- timings and timeSpent query active and completed lifetimes by exact Identifier and Type; repeated identifiers group separate status occurrences
+- clearTimings removes completed history while active clocks continue
+- ElapsedIdentifiers enables optional live elapsed display with one refresh timer per stack; raw status messages and log entries remain unchanged
+- withCancellation and checkpoint support scoped cancellation, including cancellation of an enclosing operation while a child status is active
+- Cancellation dialogs use plain informational text
+- Correct the build test task to run the project's unit and integration tests
+
 Update Version 1.6.0
 - run/runCancellable: Message, Identifier and SuccessMessage options; progress is removed before the outcome is published; a failing completion callback fails the run
 - run/runCancellable take function arguments only via Args={...}
