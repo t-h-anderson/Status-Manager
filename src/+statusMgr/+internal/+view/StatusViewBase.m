@@ -92,6 +92,11 @@ classdef (Abstract) StatusViewBase < ...
             % Release completed resources even while the view is hidden.
             obj.cleanupCompletedStatus();
 
+            if ~obj.RefreshOnRemoval && isa(eventData,"statusMgr.monitorable.StatusEventData") ...
+                    && eventData.IsElapsedRefresh
+                return
+            end
+
             if ~obj.RefreshOnRemoval && isa(eventData, "statusMgr.monitorable.StatusEventData") ...
                     && eventData.Change == "Refresh"
                 return
@@ -170,6 +175,14 @@ classdef (Abstract) StatusViewBase < ...
     end
 
     methods (Access = protected)
+
+        function message = displayMessage(obj,status)
+            %displayMessage - Add elapsed text only when a view renders it
+            message = status.Message;
+            if ~isempty(obj.Stack) && isvalid(obj.Stack) && isa(obj.Stack,"statusMgr.Stack")
+                message = obj.Stack.elapsedMessage(status);
+            end
+        end
 
         function clearDisplay(obj) %#ok<MANU>
             % Release active resources when detached or rebound.

@@ -13,16 +13,19 @@ classdef StatusEventData < event.EventData
     properties
         Status (1,1) statusMgr.Status
         Change (1,1) string {mustBeMember(Change, ["Added", "Updated", "Refresh"])} = "Added"
+        IsElapsedRefresh (1,1) logical = false % Refresh display text without recording a message update
     end
 
     methods
-        function data = StatusEventData(status, change)
+        function data = StatusEventData(status, change, nvp)
             arguments
                 status (1,1) statusMgr.Status
                 change (1,1) string = "Added"
+                nvp.IsElapsedRefresh (1,1) logical = false
             end
             data.Status = status;
             data.Change = change;
+            data.IsElapsedRefresh = nvp.IsElapsedRefresh;
         end
     end
 

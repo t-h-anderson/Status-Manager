@@ -201,56 +201,55 @@ While the function runs, the stack is the active [diagnostics route](#routing-di
 
 `stack.invoke(@action)` is the equivalent for UI callbacks. It routes diagnostics to the stack, publishes the last native warning, and publishes an uncaught exception as an Error status instead of rethrowing it. Nothing is published when the callback succeeds without warnings.
 
-## Elapsed feedback and stage timings
+## Running status timings and elapsed display
 
-Enable timing explicitly inside an operation:
+Every `Running` and `RunningCancellable` status is timed automatically while
+attached to a stack. Timing starts on addition and stops on completion or
+removal, before completion callbacks run. Errors and cancellation use the
+same lifecycle. No extra timing scope or refresh timer is needed to measure
+duration.
 
-```matlab
-function importData()
-    progress = statusMgr.util.StatusManager.beginProgress();
-    statusMgr.util.StatusManager.stage("Reading files", 0);
-    % Read the files here.
-    statusMgr.util.StatusManager.report("Read 10 files", 1);
-    statusMgr.util.StatusManager.stage("Checking dependencies");
-    % Check dependencies here.
-end
-
-stack.run(@importData);
-timings = stack.progressSummary();
-```
-
-Keep the cleanup object returned by `beginProgress()` alive until the work
-finishes. The matching stack methods are `stack.beginProgress()`,
-`stack.stage(message, value)` and the existing `stack.report(message, value)`.
-Library code can use the convenience methods on `statusMgr.util.StatusManager`
-to reach the current stack.
-
-Messages include total elapsed seconds. The progress value describes the
-current stage, from zero to one; omitting it or using `NaN` shows an activity
-indicator. There is no estimate of overall progress or completion time. New
-stages are displayed before blocking work starts. Elapsed feedback refreshes
-every half-second when MATLAB processes callbacks; it cannot refresh during a
-blocking call that does not yield.
-
-Nested progress scopes on the same stack share the outer scope's timer and
-records. Separate stacks keep independent state. Scope cleanup saves timings
-and releases the timer after success, errors or cancellation. Completing the
-running status or deleting the stack also releases the timer. A scope without
-a running status records timings without starting a timer.
-
-`stack.progressSummary()` returns the last completed scope's table with
-`Stage`, `Seconds` and `Reports` columns. Stage names use the first line of the
-stage message; report counts include the initial stage report. The table is
-empty before the first scope completes. Timings include profiler overhead
-when profiling is enabled.
-
-`statusMgr.util.StatusManager.progressSummary()` reads the **current** stack.
-After a routed operation finishes, use its stack handle to retrieve its
-timings. No file is written automatically. To export a completed scope:
+Several statuses can share an identifier. Each occurrence keeps its unique
+`ID`, and queries can sum their lifetimes:
 
 ```matlab
-writetable(stack.progressSummary(), "stage-timings.csv");
+stack = statusMgr.Stack();
+stack.run(@() pause(0.1), Identifier="Phase1");
+stack.runCancellable(@(~) pause(0.1), Identifier="Phase1");
+seconds = stack.timeSpent(Identifier="Phase1", ...
+    Type=["Running", "RunningCancellable"]);
+records = stack.timings(Identifier="Phase1");
 ```
+
+`timings()` returns `ID`, `Identifier`, `Type`, `Seconds`, and `IsComplete`.
+Active rows include their current elapsed seconds. Identifier queries use
+exact matching and accept vectors; an omitted filter selects all identifiers
+or both running types. No matches give an empty table or zero seconds.
+Other status types are not measured. Separate stacks keep separate histories,
+including when the same status object is attached to multiple stacks.
+
+Parent lifetimes include time spent in child statuses. Summing overlapping
+lifetimes can exceed wall-clock time. Repeated messages should update the
+existing status; create another status when another piece of work has its own
+lifetime. Identifiers retain their existing filtering and suppression meaning.
+
+Completed records remain until `stack.clearTimings()` or stack deletion.
+Clearing history leaves active clocks running. No timing file is written
+automatically; use `writetable(stack.timings(), "status-timings.csv")` to export.
+
+Live elapsed display is optional:
+
+```matlab
+stack.ElapsedIdentifiers = "Phase*";
+```
+
+The patterns follow the existing identifier-filter conventions. One timer per
+stack refreshes matching active statuses every half-second when MATLAB can
+process callbacks. An empty list disables display refresh; the timer also
+stops when no matching status remains or the stack is deleted. Each display
+shows the elapsed time of that status. `Status.Message` remains the original
+text, and elapsed refreshes do not add entries to recording or file-log views.
+Timing records are available whether or not live display is enabled.
 
 ## Named groups (StatusManager)
 

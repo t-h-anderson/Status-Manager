@@ -336,8 +336,9 @@ classdef Popup < statusMgr.internal.view.StatusViewBase
                 obj.ProgressDlg.Title = "Running";
             end
 
-            if ~strcmp(string([obj.ProgressDlg.Message]), status.Message)
-                obj.ProgressDlg.Message = status.Message;
+            message = obj.displayMessage(status);
+            if ~strcmp(string([obj.ProgressDlg.Message]), message)
+                obj.ProgressDlg.Message = message;
             end
 
             if obj.ProgressDlg.Cancelable ~= cancellable
