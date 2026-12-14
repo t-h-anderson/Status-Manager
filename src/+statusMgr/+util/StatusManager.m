@@ -1,7 +1,7 @@
 classdef StatusManager < handle
     %STATUSMANAGER Singleton registry of named StatusManagerGroups.
     %
-    % Each group holds a Stack and zero or more views, keyed by name.
+    % Each named group holds a Stack, views, and named file writers.
     % The "Default" group is created automatically on first access.
     %
     % Creating and clearing groups:
@@ -23,6 +23,16 @@ classdef StatusManager < handle
     %   statusMgr.util.StatusManager.addFileLog("MyGroup", LogFolder="/logs")
     %   statusMgr.util.StatusManager.addView("MyGroup", existingView)
     %   statusMgr.util.StatusManager.removeView("MyGroup", idx)
+    %
+    % Writing result text:
+    %   statusMgr.util.StatusManager.addFileWriter("MyGroup", "Results", Filename="results.txt")
+    %   statusMgr.util.StatusManager.writeData("MyGroup", "Results", "one record")
+    %   statusMgr.util.StatusManager.flushWriter("MyGroup", "Results")
+    %   statusMgr.util.StatusManager.checkpointWriter("MyGroup", "Results")
+    %   counts = statusMgr.util.StatusManager.writerStatistics("MyGroup", "Results")
+    %   statusMgr.util.StatusManager.closeWriter("MyGroup", "Results")
+    % The group owns its writers. Close explicitly to flush pending text;
+    % clear/shutdown release writers and discard their pending text.
     %
     % Querying and removing views by class or instance:
     %   views   = statusMgr.util.StatusManager.findViews("MyGroup", Class="statusMgr.view.Popup")
@@ -92,6 +102,7 @@ classdef StatusManager < handle
                 groups = values(obj.Groups);
                 for k = 1:numel(groups)
                     if isvalid(groups(k)) && ~any(groups(k) == retained)
+                        groups(k).disposeWriters();
                         groups(k).disconnectViews();
                     end
                 end
@@ -396,6 +407,8 @@ classdef StatusManager < handle
             % retained group handle) still refers to it; the caller's views
             % stay reusable. restore() reconnects a snapshotted group's
             % views. Use shutdown() to delete stacks too.
+            % File writers are released immediately; pending text is discarded.
+            % Call closeWriter before clearing to keep the final records.
             arguments
                 name (1,1) string = string(nan)
             end
@@ -406,6 +419,7 @@ classdef StatusManager < handle
                 statusMgr.util.StatusManager.instance(true);
             elseif isKey(obj.Groups, name)
                 group = obj.Groups(name);
+                group.disposeWriters();
                 group.disconnectViews();
                 obj.Groups = remove(obj.Groups, name);
             else
@@ -441,6 +455,73 @@ classdef StatusManager < handle
             end
             smg = statusMgr.util.StatusManager.get(name, Type="StatusManagerGroup");
             smg.addView(statusMgr.view.FileLog(smg.Stack, LogFolder=nvp.LogFolder), Owned=true);
+        end
+
+        function addFileWriter(name, writerName, options)
+            %ADDFILEWRITER Create and open a buffered UTF-8 writer in a group.
+            arguments
+                name (1,1) string
+                writerName (1,1) string
+                options.Filename (1,1) string
+                options.BufferLimit (1,1) double {mustBeInteger,mustBePositive,mustBeFinite} = 256*1024
+                options.FlushInterval (1,1) double {mustBePositive,mustBeFinite} = 1
+                options.Mode (1,1) string {mustBeMember(options.Mode,["w","a"])} = "w"
+                options.Identifier (1,1) string = "output:write"
+            end
+            group = statusMgr.util.StatusManager.get(name,Type="StatusManagerGroup");
+            group.addFileWriter(writerName,Filename=options.Filename,BufferLimit=options.BufferLimit, ...
+                FlushInterval=options.FlushInterval,Mode=options.Mode,Identifier=options.Identifier);
+        end
+
+        function count = writeData(name, writerName, text)
+            %WRITEDATA Send one text record to a group's named writer.
+            arguments
+                name (1,1) string
+                writerName (1,1) string
+                text (1,1) string
+            end
+            group = statusMgr.util.StatusManager.get(name,Type="StatusManagerGroup");
+            count = group.writeData(writerName,text);
+        end
+
+        function flushWriter(name, writerName)
+            %FLUSHWRITER Write the named writer's pending records now.
+            arguments
+                name (1,1) string
+                writerName (1,1) string
+            end
+            group = statusMgr.util.StatusManager.get(name,Type="StatusManagerGroup");
+            group.flushWriter(writerName);
+        end
+
+        function checkpointWriter(name, writerName)
+            %CHECKPOINTWRITER Flush the named writer after its time interval.
+            arguments
+                name (1,1) string
+                writerName (1,1) string
+            end
+            group = statusMgr.util.StatusManager.get(name,Type="StatusManagerGroup");
+            group.checkpointWriter(writerName);
+        end
+
+        function result = writerStatistics(name, writerName)
+            %WRITERSTATISTICS Return the named writer's counters.
+            arguments
+                name (1,1) string
+                writerName (1,1) string
+            end
+            group = statusMgr.util.StatusManager.get(name,Type="StatusManagerGroup");
+            result = group.writerStatistics(writerName);
+        end
+
+        function result = closeWriter(name, writerName)
+            %CLOSEWRITER Flush and release the named writer, reporting errors.
+            arguments
+                name (1,1) string
+                writerName (1,1) string
+            end
+            group = statusMgr.util.StatusManager.get(name,Type="StatusManagerGroup");
+            result = group.closeWriter(writerName);
         end
 
         function addView(name, view)

@@ -16,7 +16,7 @@ indices = (1:options.RecordCount)';
 values = [indices,sin(indices),cos(indices)];
 records = cellstr(compose('%8d %16.8e %16.8e\n',values(:,1),values(:,2),values(:,3)));
 expected = [records{:}];
-modes = ["DirectBuffer","BufferedStatus"];
+modes = ["DirectBuffer","ManagedWriter"];
 times = zeros(options.Samples,2);
 counters = cell(1,2);
 for roundIndex = 1:(options.Warmups+options.Samples)
@@ -32,11 +32,10 @@ for roundIndex = 1:(options.Warmups+options.Samples)
     end
 end
 medians = median(times,1);
-publications = [NaN,counters{2}.PublicationCount];
 report = table(modes',medians',repmat(options.Samples,2,1), ...
     [counters{1}.OpenCount;counters{2}.OpenCount], ...
-    [counters{1}.WriteCount;counters{2}.WriteCount],publications', ...
-    VariableNames=["Mode","MedianSeconds","Samples","OpenCount","WriteCount","PublicationCount"]);
+    [counters{1}.WriteCount;counters{2}.WriteCount], ...
+    VariableNames=["Mode","MedianSeconds","Samples","OpenCount","WriteCount"]);
 data = struct(MatlabVersion=string(version),RecordCount=options.RecordCount, ...
     BufferLimit=options.BufferLimit,FlushInterval=options.FlushInterval, ...
     Warmups=options.Warmups,SampleTimes=times,OutputMatches=true,Results=table2struct(report));
@@ -48,19 +47,31 @@ disp(report);
 end
 function [seconds,counters] = writeRecords(filename,mode,values,options)
 start = tic;
-if mode == "BufferedStatus"
-    writer = statusMgr.util.BufferedStatusWriter(filename, ...
+if mode == "ManagedWriter"
+    groupName = "BufferedWritingBenchmark_" + statusMgr.util.uuid();
+    stack = statusMgr.util.StatusManager.make(groupName);
+    stackCleanup = onCleanup(@() delete(stack));
+    cleanup = onCleanup(@() statusMgr.util.StatusManager.clear(groupName));
+    statusMgr.util.StatusManager.addFileWriter(groupName,"Results",Filename=filename, ...
         BufferLimit=options.BufferLimit,FlushInterval=options.FlushInterval);
+    for index = 1:size(values,1)
+        statusMgr.util.StatusManager.writeData(groupName,"Results", ...
+            sprintf('%8d %16.8e %16.8e\n',values(index,1),values(index,2),values(index,3)));
+    end
+    counters = statusMgr.util.StatusManager.closeWriter(groupName,"Results");
+    delete(cleanup);
+    delete(stackCleanup);
 else
     writer = statusMgr.internal.BufferedOutputWriter(filename, ...
         BufferLimit=options.BufferLimit,FlushInterval=options.FlushInterval);
+    cleanup = onCleanup(@() delete(writer));
+    writer.open();
+    for index = 1:size(values,1)
+        writer.fprintf('%8d %16.8e %16.8e\n',values(index,1),values(index,2),values(index,3));
+    end
+    writer.close();
+    counters = writer.statistics();
+    delete(cleanup);
 end
-cleanup = onCleanup(@() delete(writer));
-writer.open();
-for index = 1:size(values,1)
-    writer.fprintf('%8d %16.8e %16.8e\n',values(index,1),values(index,2),values(index,3));
-end
-writer.close();
 seconds = toc(start);
-counters = writer.statistics();
 end

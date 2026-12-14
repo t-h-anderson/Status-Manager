@@ -340,58 +340,69 @@ Views listen to the stack's `StatusUpdated` event. Its `statusMgr.monitorable.St
 
 ## Buffered result writing
 
-Use `statusMgr.util.BufferedStatusWriter` for a stream of result text. It
-collects records before creating or updating a status, then sends each complete
-batch to an owned `statusMgr.view.BufferedFileWriter`. The file stays open
-throughout the run. Every record keeps its original order and UTF-8 bytes.
+Use `statusMgr.util.StatusManager` to manage a stream of result text. Each
+named group owns its file writers. The manager sends text directly to a
+writer and reports each batch write through the group's existing status
+stack. The file stays open throughout the run. Records keep their original
+order and UTF-8 bytes. Status notifications carry progress, not file data.
 
 ```matlab
-stack = statusMgr.Stack();
-writer = statusMgr.util.BufferedStatusWriter("results.txt", Stack=stack, ...
+import statusMgr.util.StatusManager
+stack = StatusManager.make("Solver", EnableCommandWindow=true);
+cleanup = onCleanup(@() StatusManager.clear("Solver"));
+StatusManager.addFileWriter("Solver", "Results", Filename="results.txt", ...
     BufferLimit=256*1024, FlushInterval=1);
-cleanup = onCleanup(@() delete(writer));
-writer.open();
 for k = 1:10000
-    writer.fprintf('%8d %16.8e\n', k, sin(k));
-    % Call writer.checkpoint() during calculation steps without output.
+    StatusManager.writeData("Solver", "Results", ...
+        sprintf('%8d %16.8e\n', k, sin(k)));
+    % Call StatusManager.checkpointWriter("Solver", "Results") during
+    % calculation steps without output.
 end
-writer.close();
+counts = StatusManager.closeWriter("Solver", "Results");
 ```
 
-The defaults are a 256 KiB buffer and a one-second interval. Publication
+The defaults are a 256 KiB buffer and a one-second interval. Writing
 happens when the buffer reaches its size limit, at the next output call or
-checkpoint after the interval, or on `flush()`/`close()`. This is a synchronous
-time check, so a long calculation without checkpoints can delay publication.
-A single record at least as large as the limit is published directly after
-draining earlier records. The file view writes each batch immediately; it
-does not add another timed buffer.
+checkpoint after the interval, or on `flushWriter`/`closeWriter`. This is a
+synchronous time check, so a long calculation without checkpoints can delay
+writing. A single record at least as large as the limit is written directly
+after draining earlier records. The manager creates a Running status only
+while a batch is written, then removes it to reveal any enclosing operation.
 
-`Stack` is optional. If omitted, the writer creates and owns a private stack.
-With a shared stack, each writer records only its own batches, even when
-several files use the same identifier. Ordinary statuses and elapsed-time
-refreshes are not written into result files. The writer reuses one status and
-removes it on close. It never deletes a supplied stack or its other statuses.
+Writer names are unique within a group. Several writers can use the same
+status identifier without mixing their output. Ordinary statuses and
+elapsed-time refreshes never write result bytes. `addFileWriter` opens the
+destination immediately; `Mode="a"` appends instead of truncating it. A
+duplicate name is rejected before touching the file. After `closeWriter`,
+the name can be used again.
 
-Batches are hidden from display views by default. Set `IsVisible=true` to
-show the writer's progress status. Hiding or suppressing a status does not
-discard result bytes. `FileLog` continues to provide decorated application
-logs; the new file view preserves the exact result text.
+Writing statuses use `Identifier="output:write"` by default. Set another
+identifier when registering a writer, or suppress it through the stack to
+hide writing progress. Suppression never discards result bytes. `FileLog`
+continues to provide decorated application logs; result writers preserve
+the exact text supplied to `writeData` without adding newlines or metadata.
 
-Always call `close()` to flush the final batch and report write errors. On a
-handled calculation error, call `close()` before rethrowing if the partial
-report should be kept. Deleting the writer releases resources and discards
-unpublished records. `open("a")` keeps an already-open stream; `open("w")`
-truncates the file and discards unpublished records. Counters returned by
-`statistics()` include original `Records`, file `WriteCount`,
-`PublicationCount`, `PeakBufferedBytes`, and `PendingBytes`. Buffer counters
-cover payload bytes, not total MATLAB object memory.
+Always call `closeWriter` to flush the final batch and report write errors.
+On a handled calculation error, call it before rethrowing if the partial
+report should be kept. File errors are reported to the group's stack and
+rethrown directly to the caller. A failed batch cannot be retried, because a
+partial write could otherwise duplicate bytes. Close releases and unregisters
+the writer even when the final flush fails. Calculation cancellation does
+not prevent explicitly flushing the partial report.
+
+`clear` and `shutdown` release owned writers immediately and discard pending
+records. Close writers first to keep the final records. The existing stack
+and view ownership rules still apply. `writerStatistics` returns `Records`,
+`Bytes`, `OpenCount`, `WriteCount`, `PeakBufferedBytes`, and `PendingBytes`.
+`closeWriter` returns the final counters. Buffer counters cover payload bytes,
+not total MATLAB object memory.
 
 From a source checkout with `src/` and `test/` on the MATLAB path, run
 `benchmarkBufferedStatusWriter` for an isolated comparison against direct
 buffering. It uses 10,000 numerical records, two warmups and five measured
 rounds, rotates writer order, and checks complete output after every run.
 Results are saved under `test/artifacts/buffered-status-performance/`.
-Timings include construction, opening, formatting, publication and final
+Timings include construction, opening, formatting, status reporting and final
 close. File close does not establish persistence to physical storage.
 
 ## Examples

@@ -1,5 +1,5 @@
 classdef StatusManagerGroup < handle
-    %STATUSMANAGERGROUP A single Stack with a heterogeneous array of views.
+    %STATUSMANAGERGROUP A status stack, views, and named file writers.
     %
     % Managed by statusMgr.util.StatusManager; not intended for direct use.
     %
@@ -10,11 +10,14 @@ classdef StatusManagerGroup < handle
     % views it creates) are deleted when removed or when the group is
     % deleted. Other views are only disconnected (setStack([])) and can be
     % reused. Deleting the group never deletes its Stack.
+    % Named file writers belong to the group. Explicit close flushes them;
+    % clearing or deleting the group releases them and discards pending data.
 
     properties (SetAccess = protected)
         Stack
         Views (1,:) statusMgr.internal.view.StatusViewInterface = ...
             statusMgr.internal.view.StatusViewInterface.empty(1,0)
+        Writers (1,1) dictionary = configureDictionary("string", "cell")
     end
 
     properties (Access = private)
@@ -25,12 +28,19 @@ classdef StatusManagerGroup < handle
 
     methods
         function delete(obj)
-            % Release owned views only. The Stack is left untouched:
+            % Release owned writers and views. The Stack is left untouched:
             % callers may still hold the handle returned by make(). Use
             % StatusManager.shutdown() to destroy stacks explicitly.
+            failure = [];
+            try
+                obj.disposeWriters();
+            catch cause
+                failure = cause;
+            end
             obj.disconnectViews();
             owned = obj.Views(obj.IsOwned);
             delete(owned(isvalid(owned)));
+            if ~isempty(failure), rethrow(failure); end
         end
 
 
@@ -57,6 +67,132 @@ classdef StatusManagerGroup < handle
 
         function obj = StatusManagerGroup()
             obj.Stack = statusMgr.Stack();
+        end
+
+        function addFileWriter(obj, name, options)
+            %ADDFILEWRITER Create and open a named buffered UTF-8 writer.
+            arguments
+                obj (1,1)
+                name (1,1) string
+                options.Filename (1,1) string
+                options.BufferLimit (1,1) double {mustBeInteger,mustBePositive,mustBeFinite} = 256*1024
+                options.FlushInterval (1,1) double {mustBePositive,mustBeFinite} = 1
+                options.Mode (1,1) string {mustBeMember(options.Mode,["w","a"])} = "w"
+                options.Identifier (1,1) string = "output:write"
+            end
+            obj.checkWriterName(name);
+            writer = statusMgr.internal.BufferedOutputWriter(options.Filename, ...
+                BufferLimit=options.BufferLimit,FlushInterval=options.FlushInterval);
+            try
+                writer.open(options.Mode);
+                obj.addWriter(name,writer,Identifier=options.Identifier);
+            catch failure
+                delete(writer);
+                obj.reportWriteFailure(failure);
+                rethrow(failure);
+            end
+        end
+
+        function addWriter(obj, name, writer, options)
+            %ADDWRITER Take ownership of an open writer and report its batches.
+            arguments
+                obj (1,1)
+                name (1,1) string
+                writer (1,1) statusMgr.internal.BufferedOutputWriter
+                options.Identifier (1,1) string = "output:write"
+            end
+            obj.checkWriterName(name);
+            if ~writer.IsOpen
+                error("statusMgr:StatusManagerGroup:closedWriter","Open the writer before registering it.");
+            end
+            if any(cellfun(@(existing) existing == writer,values(obj.Writers)))
+                error("statusMgr:StatusManagerGroup:registeredWriter","The writer already belongs to this group.");
+            end
+            if ~isempty(writer.WriteFcn)
+                error("statusMgr:StatusManagerGroup:managedWriter","The writer already has a batch-write callback.");
+            end
+            weakGroup = matlab.lang.WeakReference(obj);
+            writer.WriteFcn = @(action,count) statusMgr.util.StatusManagerGroup.writeWithStatus( ...
+                weakGroup,name,options.Identifier,action,count);
+            obj.Writers{name} = writer;
+        end
+
+        function count = writeData(obj, name, text)
+            %WRITEDATA Send one record of text to a named writer.
+            arguments
+                obj (1,1)
+                name (1,1) string
+                text (1,1) string
+            end
+            writer = obj.getWriter(name);
+            count = writer.writeText(text);
+        end
+
+        function flushWriter(obj, name)
+            %FLUSHWRITER Write all pending records now.
+            arguments
+                obj (1,1)
+                name (1,1) string
+            end
+            writer = obj.getWriter(name);
+            writer.flush();
+        end
+
+        function checkpointWriter(obj, name)
+            %CHECKPOINTWRITER Flush if the writer's interval has elapsed.
+            arguments
+                obj (1,1)
+                name (1,1) string
+            end
+            writer = obj.getWriter(name);
+            writer.checkpoint();
+        end
+
+        function result = writerStatistics(obj, name)
+            %WRITERSTATISTICS Return record, byte and file-write counters.
+            arguments
+                obj (1,1)
+                name (1,1) string
+            end
+            writer = obj.getWriter(name);
+            result = writer.statistics();
+        end
+
+        function result = closeWriter(obj, name)
+            %CLOSEWRITER Flush, release and unregister a named writer.
+            arguments
+                obj (1,1)
+                name (1,1) string
+            end
+            writer = obj.getWriter(name);
+            obj.Writers = remove(obj.Writers,name);
+            cleanup = onCleanup(@() delete(writer));
+            try
+                writer.close();
+            catch failure
+                obj.reportWriteFailure(failure);
+                rethrow(failure);
+            end
+            result = writer.statistics();
+        end
+
+        function disposeWriters(obj)
+            %DISPOSEWRITERS Release every writer without flushing pending data.
+            writers = values(obj.Writers);
+            obj.Writers = configureDictionary("string", "cell");
+            failure = [];
+            for k = 1:numel(writers)
+                try
+                    delete(writers{k});
+                catch cause
+                    if isempty(failure)
+                        failure = cause;
+                    else
+                        failure = addCause(failure,cause);
+                    end
+                end
+            end
+            if ~isempty(failure), rethrow(failure); end
         end
 
         function addView(obj, view, nvp)
@@ -188,6 +324,36 @@ classdef StatusManagerGroup < handle
 
     methods (Access = private)
 
+        function checkWriterName(obj, name)
+            if strlength(name) == 0
+                error("statusMgr:StatusManagerGroup:emptyWriterName","A writer name cannot be empty.");
+            end
+            if isKey(obj.Writers,name)
+                error("statusMgr:StatusManagerGroup:duplicateWriter","Writer '%s' already exists.",name);
+            end
+        end
+
+        function writer = getWriter(obj, name)
+            if ~isKey(obj.Writers,name)
+                error("statusMgr:StatusManagerGroup:unknownWriter","No writer named '%s' exists in this group.",name);
+            end
+            writer = obj.Writers{name};
+        end
+
+        function reportWriteFailure(obj, failure)
+            if ~isempty(obj.Stack) && isvalid(obj.Stack)
+                try
+                    current = obj.Stack.CurrentStatus;
+                    if current.Type == statusMgr.StatusType.Error && isequal(current.Data,failure)
+                        return
+                    end
+                    obj.Stack.addError(failure);
+                catch
+                    % Preserve the file error if reporting also fails.
+                end
+            end
+        end
+
         function mask = matchMask(obj, className, instance)
             % Row logical mask over obj.Views. A view matches when it
             % satisfies every supplied criterion (AND). No criteria => all.
@@ -205,7 +371,49 @@ classdef StatusManagerGroup < handle
 
     end
 
+    methods (Static, Hidden)
+
+        function writeWithStatus(weakGroup, name, identifier, action, count)
+            % Wrap the direct file operation. Status events carry no file data.
+            group = weakGroup.Handle;
+            if isempty(group) || ~isvalid(group) || ~isvalid(group.Stack)
+                action();
+                return
+            end
+            stack = group.Stack;
+            status = stack.addStatus("Running", ...
+                Message="Writing " + count + " result bytes to " + name,Identifier=identifier);
+            cleanup = onCleanup(@() statusMgr.util.StatusManagerGroup.finishWriting(stack,status));
+            failure = [];
+            try
+                action();
+            catch cause
+                failure = cause;
+            end
+            try
+                statusMgr.util.StatusManagerGroup.finishWriting(stack,status);
+            catch cause
+                if isempty(failure)
+                    failure = cause;
+                else
+                    failure = addCause(failure,cause);
+                end
+            end
+            if ~isempty(failure)
+                group.reportWriteFailure(failure);
+                rethrow(failure);
+            end
+        end
+
+    end
+
     methods (Static, Access = private)
+
+        function finishWriting(stack, status)
+            if isvalid(stack) && isvalid(status) && ~status.IsComplete
+                stack.removeStatus(status);
+            end
+        end
 
         function scopedRemove(group, view, doDelete)
             % Teardown for addViewScoped's onCleanup. Detach the view from
