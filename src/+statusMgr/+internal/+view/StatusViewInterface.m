@@ -1,4 +1,4 @@
-classdef (Abstract) StatusViewInterface < handle & matlab.mixin.Heterogeneous
+classdef (Abstract) StatusViewInterface < statusMgr.output.Output
     %STATUSVIEWINTERFACE Public contract for views that observe a Stack.
     %
     % This is intentionally narrow — it declares only what callers and
@@ -25,12 +25,10 @@ classdef (Abstract) StatusViewInterface < handle & matlab.mixin.Heterogeneous
         setStack(obj, stack)
     end
 
-    methods (Static, Sealed, Access = protected)
-        function obj = getDefaultScalarElement() %#ok<STOUT>
-            % Required by matlab.mixin.Heterogeneous. We never need
-            % auto-generated default elements, so error if called.
-            error("statusMgr:view:noDefault", ...
-                "StatusViewInterface has no default scalar element.");
+    methods
+        function close(obj)
+            %CLOSE Disconnect the observer and release its active resources.
+            obj.setStack(statusMgr.Stack.empty(1,0));
         end
     end
 

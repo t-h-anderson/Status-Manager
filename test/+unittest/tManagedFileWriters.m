@@ -8,9 +8,8 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
         function setup(testCase)
             fixture = testCase.applyFixture(matlab.unittest.fixtures.WorkingFolderFixture);
             testCase.Filename = string(fullfile(fixture.Folder,"results.txt"));
-            token = statusMgr.util.StatusManager.snapshot();
-            testCase.addTeardown(@() statusMgr.util.StatusManager.restore(token));
-            testCase.addTeardown(@() statusMgr.util.StatusManager.clear("ManagedWriterTest"));
+            isolation = statusMgr.util.StatusManager.isolate();
+            testCase.addTeardown(@() delete(isolation));
             testCase.Stack = statusMgr.util.StatusManager.make("ManagedWriterTest");
             testCase.addTeardown(@() delete(testCase.Stack));
         end
@@ -21,17 +20,17 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             StatusManager.addFileWriter("ManagedWriterTest","Results", ...
                 Filename=testCase.Filename,FlushInterval=60);
             count = StatusManager.writeData("ManagedWriterTest","Results","abc");
-            before = StatusManager.writerStatistics("ManagedWriterTest","Results");
+            before = StatusManager.outputStatistics("ManagedWriterTest","Results");
             testCase.verifyEqual(count,3);
             testCase.verifyEqual(before.PendingBytes,3);
             testCase.verifyEmpty(testCase.Stack.timings());
-            after = StatusManager.closeWriter("ManagedWriterTest","Results");
+            after = StatusManager.closeOutput("ManagedWriterTest","Results");
             testCase.verifyEqual(fileread(testCase.Filename),'abc');
             testCase.verifyEqual(after.WriteCount,1);
             testCase.verifyEqual(after.PendingBytes,0);
             testCase.verifyFalse(after.IsOpen);
             testCase.verifyError(@() StatusManager.writeData("ManagedWriterTest","Results","x"), ...
-                "statusMgr:StatusManagerGroup:unknownWriter");
+                "statusMgr:StatusManagerGroup:UnknownOutput");
         end
 
         function tStatusTracksActualBatchWrites(testCase)
@@ -44,7 +43,7 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             StatusManager.writeData("ManagedWriterTest","Results","ab");
             StatusManager.writeData("ManagedWriterTest","Results","cd");
             StatusManager.writeData("ManagedWriterTest","Results","ef");
-            StatusManager.closeWriter("ManagedWriterTest","Results");
+            StatusManager.closeOutput("ManagedWriterTest","Results");
             records = testCase.Stack.timings(Identifier="results:write");
             testCase.verifyEqual(height(records),2);
             testCase.verifyTrue(all(records.IsComplete));
@@ -63,14 +62,14 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             StatusManager.addFileWriter("ManagedWriterTest","Second",Filename=testCase.Filename+".other",FlushInterval=60);
             StatusManager.writeData("ManagedWriterTest","First","a1");
             StatusManager.writeData("ManagedWriterTest","Second","b1");
-            StatusManager.flushWriter("ManagedWriterTest","First");
+            StatusManager.flushOutput("ManagedWriterTest","First");
             warningStatus = testCase.Stack.addStatus("Warning",Message="Unrelated",Data=uint8('ignored'));
             testCase.Stack.removeStatus(warningStatus);
             testCase.Stack.ElapsedIdentifiers = "output:*";
             StatusManager.writeData("ManagedWriterTest","First","a2");
             StatusManager.writeData("ManagedWriterTest","Second","b2");
-            StatusManager.closeWriter("ManagedWriterTest","First");
-            StatusManager.closeWriter("ManagedWriterTest","Second");
+            StatusManager.closeOutput("ManagedWriterTest","First");
+            StatusManager.closeOutput("ManagedWriterTest","Second");
             testCase.verifyEqual(fileread(testCase.Filename),'a1a2');
             testCase.verifyEqual(fileread(testCase.Filename+".other"),'b1b2');
         end
@@ -80,7 +79,7 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             testCase.Stack.suppressIdentifier("output:*");
             StatusManager.addFileWriter("ManagedWriterTest","Results",Filename=testCase.Filename);
             StatusManager.writeData("ManagedWriterTest","Results","kept");
-            StatusManager.closeWriter("ManagedWriterTest","Results");
+            StatusManager.closeOutput("ManagedWriterTest","Results");
             testCase.verifyEqual(fileread(testCase.Filename),'kept');
         end
 
@@ -89,14 +88,14 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             StatusManager.addFileWriter("ManagedWriterTest","Results", ...
                 Filename=testCase.Filename,FlushInterval=0.2);
             StatusManager.writeData("ManagedWriterTest","Results","checkpoint");
-            before = StatusManager.writerStatistics("ManagedWriterTest","Results");
+            before = StatusManager.outputStatistics("ManagedWriterTest","Results");
             testCase.verifyEqual(before.WriteCount,0);
             pause(0.25);
-            StatusManager.checkpointWriter("ManagedWriterTest","Results");
-            after = StatusManager.writerStatistics("ManagedWriterTest","Results");
+            StatusManager.checkpointOutput("ManagedWriterTest","Results");
+            after = StatusManager.outputStatistics("ManagedWriterTest","Results");
             testCase.verifyEqual(after.WriteCount,1);
             testCase.verifyEqual(after.PendingBytes,0);
-            StatusManager.closeWriter("ManagedWriterTest","Results");
+            StatusManager.closeOutput("ManagedWriterTest","Results");
             testCase.verifyEqual(fileread(testCase.Filename),'checkpoint');
         end
 
@@ -104,11 +103,11 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             import statusMgr.util.StatusManager
             StatusManager.addFileWriter("ManagedWriterTest","Initial",Filename=testCase.Filename);
             StatusManager.writeData("ManagedWriterTest","Initial",sprintf('first\n'));
-            StatusManager.closeWriter("ManagedWriterTest","Initial");
+            StatusManager.closeOutput("ManagedWriterTest","Initial");
             StatusManager.addFileWriter("ManagedWriterTest","Results",Filename=testCase.Filename,Mode="a");
             text = sprintf('%s %.2f\n',char(945),1.25);
             StatusManager.writeData("ManagedWriterTest","Results",text);
-            StatusManager.closeWriter("ManagedWriterTest","Results");
+            StatusManager.closeOutput("ManagedWriterTest","Results");
             testCase.verifyEqual(fileread(testCase.Filename),sprintf('first\n%s',text));
         end
 
@@ -117,18 +116,18 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             StatusManager.addFileWriter("ManagedWriterTest","Results",Filename=testCase.Filename,FlushInterval=60);
             StatusManager.writeData("ManagedWriterTest","Results","kept");
             testCase.verifyError(@() StatusManager.addFileWriter("ManagedWriterTest","Results", ...
-                Filename=testCase.Filename),"statusMgr:StatusManagerGroup:duplicateWriter");
-            StatusManager.closeWriter("ManagedWriterTest","Results");
+                Filename=testCase.Filename),"statusMgr:StatusManagerGroup:DuplicateOutput");
+            StatusManager.closeOutput("ManagedWriterTest","Results");
             testCase.verifyEqual(fileread(testCase.Filename),'kept');
         end
 
         function tInvalidDestinationReportsAndRethrows(testCase)
             import statusMgr.util.StatusManager
             testCase.verifyError(@() StatusManager.addFileWriter("ManagedWriterTest","Results", ...
-                Filename=testCase.Filename+"/missing.txt"),"statusMgr:BufferedOutputWriter:Open");
+                Filename=testCase.Filename+"/missing.txt"),"statusMgr:FileWriter:Open");
             testCase.verifyEqual(testCase.Stack.CurrentStatus.Type,statusMgr.StatusType.Error);
-            testCase.verifyError(@() StatusManager.writerStatistics("ManagedWriterTest","Results"), ...
-                "statusMgr:StatusManagerGroup:unknownWriter");
+            testCase.verifyError(@() StatusManager.outputStatistics("ManagedWriterTest","Results"), ...
+                "statusMgr:StatusManagerGroup:UnknownOutput");
         end
 
         function tFileFailureReportsAndRethrowsDirectly(testCase)
@@ -136,31 +135,31 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             group = StatusManager.get("ManagedWriterTest",Type="StatusManagerGroup");
             writer = unittest.helpers.FailingBufferedWriter(testCase.Filename);
             writer.open();
-            group.addWriter("Results",writer);
+            group.addOutput("Results",writer,Owned=true);
             StatusManager.writeData("ManagedWriterTest","Results","pending");
-            testCase.verifyError(@() StatusManager.flushWriter("ManagedWriterTest","Results"), ...
-                "test:BufferedOutputWriter:DiskFailure");
+            testCase.verifyError(@() StatusManager.flushOutput("ManagedWriterTest","Results"), ...
+                "test:FileWriter:DiskFailure");
             testCase.verifyEqual(testCase.Stack.CurrentStatus.Type,statusMgr.StatusType.Error);
-            testCase.verifyEqual(testCase.Stack.CurrentStatus.Data.identifier,'test:BufferedOutputWriter:DiskFailure');
+            testCase.verifyEqual(testCase.Stack.CurrentStatus.Data.identifier,'test:FileWriter:DiskFailure');
             timings = testCase.Stack.timings(Identifier="output:write");
             testCase.verifyTrue(all(timings.IsComplete));
-            testCase.verifyError(@() StatusManager.closeWriter("ManagedWriterTest","Results"), ...
-                "test:BufferedOutputWriter:DiskFailure");
+            testCase.verifyError(@() StatusManager.closeOutput("ManagedWriterTest","Results"), ...
+                "test:FileWriter:DiskFailure");
             testCase.verifyFalse(isvalid(writer));
-            testCase.verifyEqual(numEntries(group.Writers),0);
+            testCase.verifyEqual(numel(group.outputNames()),0);
         end
 
-        function tClearReleasesWritersEvenWithRetainedGroup(testCase)
+        function tClearFlushesWritersEvenWithRetainedGroup(testCase)
             import statusMgr.util.StatusManager
             group = StatusManager.get("ManagedWriterTest",Type="StatusManagerGroup");
             StatusManager.addFileWriter("ManagedWriterTest","Results",Filename=testCase.Filename,FlushInterval=60);
-            writer = group.Writers{"Results"};
+            writer = group.getOutput("Results");
             StatusManager.writeData("ManagedWriterTest","Results","discard");
             StatusManager.clear("ManagedWriterTest");
             testCase.verifyFalse(isvalid(writer));
-            testCase.verifyEqual(numEntries(group.Writers),0);
+            testCase.verifyFalse(isvalid(group));
             testCase.verifyTrue(isvalid(testCase.Stack));
-            testCase.verifyEqual(fileread(testCase.Filename),'');
+            testCase.verifyEqual(fileread(testCase.Filename),'discard');
             replacement = StatusManager.make("ManagedWriterTest");
             testCase.addTeardown(@() delete(replacement));
         end
@@ -170,7 +169,7 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             StatusManager.addFileWriter("ManagedWriterTest","Results",Filename=testCase.Filename,FlushInterval=60);
             StatusManager.writeData("ManagedWriterTest","Results","kept");
             delete(testCase.Stack);
-            StatusManager.closeWriter("ManagedWriterTest","Results");
+            StatusManager.closeOutput("ManagedWriterTest","Results");
             testCase.verifyEqual(fileread(testCase.Filename),'kept');
         end
 
@@ -182,7 +181,7 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             StatusManager.addFileWriter("ManagedWriterTest","Results",Filename=testCase.Filename,FlushInterval=60);
             StatusManager.writeData("ManagedWriterTest","Results","partial report");
             parent.complete();
-            StatusManager.closeWriter("ManagedWriterTest","Results");
+            StatusManager.closeOutput("ManagedWriterTest","Results");
             testCase.verifyEqual(fileread(testCase.Filename),'partial report');
             testCase.verifyEqual(testCase.Stack.CurrentStatus.Type,statusMgr.StatusType.Idle);
         end
@@ -192,12 +191,12 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             group = StatusManager.get("ManagedWriterTest",Type="StatusManagerGroup");
             writer = unittest.helpers.FailingCloseWriter(testCase.Filename);
             writer.open();
-            group.addWriter("Results",writer);
+            group.addOutput("Results",writer,Owned=true);
             StatusManager.writeData("ManagedWriterTest","Results","written");
-            testCase.verifyError(@() StatusManager.closeWriter("ManagedWriterTest","Results"), ...
-                "test:BufferedOutputWriter:CloseFailure");
+            testCase.verifyError(@() StatusManager.closeOutput("ManagedWriterTest","Results"), ...
+                "test:FileWriter:CloseFailure");
             testCase.verifyFalse(isvalid(writer));
-            testCase.verifyEqual(numEntries(group.Writers),0);
+            testCase.verifyEqual(numel(group.outputNames()),0);
             testCase.verifyEqual(testCase.Stack.CurrentStatus.Type,statusMgr.StatusType.Error);
             testCase.verifyEqual(fileread(testCase.Filename),'written');
         end
@@ -207,7 +206,7 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             stack = group.Stack;
             testCase.addTeardown(@() delete(stack));
             group.addFileWriter("Results",Filename=testCase.Filename,FlushInterval=60);
-            writer = group.Writers{"Results"};
+            writer = group.getOutput("Results");
             group.writeData("Results","discard");
             delete(group);
             testCase.verifyFalse(isvalid(writer));
@@ -219,12 +218,12 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             import statusMgr.util.StatusManager
             testCase.verifyError(@() StatusManager.writeData("MissingWriterTest","Results","x"), ...
                 "statusMgr:StatusManager:unknownGroup");
-            testCase.verifyError(@() StatusManager.flushWriter("ManagedWriterTest","Missing"), ...
-                "statusMgr:StatusManagerGroup:unknownWriter");
-            testCase.verifyError(@() StatusManager.closeWriter("ManagedWriterTest","Missing"), ...
-                "statusMgr:StatusManagerGroup:unknownWriter");
+            testCase.verifyError(@() StatusManager.flushOutput("ManagedWriterTest","Missing"), ...
+                "statusMgr:StatusManagerGroup:UnknownOutput");
+            testCase.verifyError(@() StatusManager.closeOutput("ManagedWriterTest","Missing"), ...
+                "statusMgr:StatusManagerGroup:UnknownOutput");
             testCase.verifyError(@() StatusManager.addFileWriter("ManagedWriterTest","",Filename=testCase.Filename), ...
-                "statusMgr:StatusManagerGroup:emptyWriterName");
+                "statusMgr:StatusManagerGroup:EmptyOutputName");
             testCase.verifyFalse(isfile(testCase.Filename));
         end
 
@@ -232,10 +231,10 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             import statusMgr.util.StatusManager
             StatusManager.addFileWriter("ManagedWriterTest","Results",Filename=testCase.Filename);
             StatusManager.writeData("ManagedWriterTest","Results","first");
-            StatusManager.closeWriter("ManagedWriterTest","Results");
+            StatusManager.closeOutput("ManagedWriterTest","Results");
             StatusManager.addFileWriter("ManagedWriterTest","Results",Filename=testCase.Filename,Mode="a");
             StatusManager.writeData("ManagedWriterTest","Results","second");
-            StatusManager.closeWriter("ManagedWriterTest","Results");
+            StatusManager.closeOutput("ManagedWriterTest","Results");
             testCase.verifyEqual(fileread(testCase.Filename),'firstsecond');
         end
 
@@ -247,23 +246,23 @@ classdef tManagedFileWriters < matlab.unittest.TestCase
             testCase.addTeardown(@() delete(otherStack));
             testCase.addTeardown(@() delete(other));
             StatusManager.addFileWriter("ManagedWriterTest","Results",Filename=testCase.Filename);
-            writer = group.Writers{"Results"};
-            testCase.verifyError(@() group.addWriter("Again",writer), ...
-                "statusMgr:StatusManagerGroup:registeredWriter");
-            testCase.verifyError(@() other.addWriter("Borrowed",writer), ...
-                "statusMgr:StatusManagerGroup:managedWriter");
+            writer = group.getOutput("Results");
+            testCase.verifyError(@() group.addOutput("Again",writer), ...
+                "statusMgr:Output:Registered");
+            testCase.verifyError(@() other.addOutput("Borrowed",writer), ...
+                "statusMgr:Output:Registered");
         end
 
         function tShutdownReleasesWritersBeforeStacks(testCase)
             import statusMgr.util.StatusManager
             StatusManager.addFileWriter("ManagedWriterTest","Results",Filename=testCase.Filename,FlushInterval=60);
             group = StatusManager.get("ManagedWriterTest",Type="StatusManagerGroup");
-            writer = group.Writers{"Results"};
+            writer = group.getOutput("Results");
             StatusManager.writeData("ManagedWriterTest","Results","discard");
             StatusManager.shutdown();
             testCase.verifyFalse(isvalid(writer));
             testCase.verifyFalse(isvalid(testCase.Stack));
-            testCase.verifyEqual(fileread(testCase.Filename),'');
+            testCase.verifyEqual(fileread(testCase.Filename),'discard');
             replacement = StatusManager.make("ManagedWriterTest");
             testCase.addTeardown(@() delete(replacement));
         end

@@ -155,8 +155,9 @@ statusMgr.view.FileLog(myStack, LogFolder=pwd, ...
     Format="json-lines", MaxBytes=1e6);
 %%
 %[text] ## Named groups and diagnostics
-%[text] StatusManager keeps named stacks with their views, so any part of an app can fetch the same stack by name. Views it creates are owned by the group; views you add with addView stay yours. clear disconnects a group's views but never deletes its stack; shutdown disposes of everything.
-editorStack = statusMgr.util.StatusManager.make("Editor", EnableCommandWindow=true);
+%[text] StatusManager keeps a stack and named outputs in each group. Views observe statuses; writers accept explicit text. Factories own their outputs, and addOutput borrows by default. Normal cleanup flushes owned writers. clear keeps stack handles; shutdown also deletes the stacks.
+editorStack = statusMgr.util.StatusManager.make("Editor");
+statusMgr.util.StatusManager.addCommandWindow("Editor", "Terminal");
 sameStack = statusMgr.util.StatusManager.get("Editor");
 %[text] Library code without a stack handle can report through whichever stack is active. run, runCancellable and invoke make their stack active; withStack does so for any scope. With no active stack, reports go to the Default group.
 route = statusMgr.util.StatusManager.withStack(editorStack);

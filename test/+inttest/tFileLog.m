@@ -14,6 +14,8 @@ classdef tFileLog < matlab.uitest.TestCase
             testCase.Stack = statusMgr.Stack();
             testCase.FileLogView = statusMgr.view.FileLog(testCase.Stack, ...
                 LogFolder=testCase.Folder);
+            testCase.addTeardown(@() delete(testCase.Stack));
+            testCase.addTeardown(@() delete(testCase.FileLogView));
         end
     end
 
@@ -337,6 +339,113 @@ classdef tFileLog < matlab.uitest.TestCase
             testCase.verifyTrue(contains(lines, "Need input"))
         end
 
+        function tUnicodeRotationUsesCompleteByteCount(testCase)
+            ending = nativeEnding();
+            record = "[Info] " + string(char(945)) + ending;
+            limit = 2*numel(unicode2native(char(record),'UTF-8')) - 1;
+            view = statusMgr.view.FileLog(testCase.Stack,LogFolder=testCase.Folder, ...
+                LogFilename="unicode.log",MaxBytes=limit,IncludeTimestamp=false,IncludeUser=false);
+            testCase.addTeardown(@() delete(view));
+            testCase.Stack.addStatus("Info",Message=string(char(945)));
+            testCase.Stack.addStatus("Info",Message=string(char(945)));
+            testCase.verifyTrue(isfile(fullfile(testCase.Folder,"unicode_1.log")));
+            testCase.verifyEqual(readBytes(fullfile(testCase.Folder,"unicode.log")), ...
+                unicode2native(char(record),'UTF-8'));
+        end
+
+        function tExactRotationLimitAndOccupiedSuffix(testCase)
+            ending = nativeEnding();
+            record = "[Info] a" + ending;
+            writelines("occupied",fullfile(testCase.Folder,"exact_1.log"));
+            view = statusMgr.view.FileLog(testCase.Stack,LogFolder=testCase.Folder, ...
+                LogFilename="exact.log",MaxBytes=2*numel(unicode2native(char(record),'UTF-8')), ...
+                IncludeTimestamp=false,IncludeUser=false);
+            testCase.addTeardown(@() delete(view));
+            testCase.Stack.addStatus("Info",Message="a");
+            testCase.Stack.addStatus("Info",Message="a");
+            testCase.verifyFalse(isfile(fullfile(testCase.Folder,"exact_2.log")));
+            testCase.Stack.addStatus("Info",Message="a");
+            testCase.verifyTrue(isfile(fullfile(testCase.Folder,"exact_2.log")));
+            testCase.verifyEqual(readBytes(fullfile(testCase.Folder,"exact_2.log")), ...
+                unicode2native(char(record+record),'UTF-8'));
+            testCase.verifyEqual(readlines(fullfile(testCase.Folder,"exact_1.log")),["occupied";""]);
+        end
+
+        function tEmbeddedAndTrailingNewlinesMatchWritelines(testCase)
+            view = statusMgr.view.FileLog(testCase.Stack,LogFolder=testCase.Folder, ...
+                LogFilename="lines.log",IncludeTimestamp=false,IncludeUser=false);
+            testCase.addTeardown(@() delete(view));
+            message = "100% " + string(char(945)) + newline + "last" + nativeEnding();
+            testCase.Stack.addStatus("Info",Message=message);
+            reference = fullfile(testCase.Folder,"reference.txt");
+            writelines("[Info] " + message,reference);
+            testCase.verifyEqual(readBytes(fullfile(testCase.Folder,"lines.log")),readBytes(reference));
+        end
+
+        function tDestinationChangesApplyToTheNextRecord(testCase)
+            view = statusMgr.view.FileLog(testCase.Stack,LogFolder=testCase.Folder, ...
+                LogFilename="first.log",IncludeTimestamp=false,IncludeUser=false);
+            testCase.addTeardown(@() delete(view));
+            testCase.Stack.addStatus("Info",Message="first");
+            view.LogFilename = "second.log";
+            testCase.Stack.addStatus("Info",Message="second");
+            testCase.verifyEqual(readlines(fullfile(testCase.Folder,"first.log")),["[Info] first";""]);
+            testCase.verifyEqual(readlines(fullfile(testCase.Folder,"second.log")),["[Info] second";""]);
+        end
+
+        function tOpenFailureIsRememberedWithoutRecursiveLogging(testCase)
+            view = statusMgr.view.FileLog(testCase.Stack,LogFolder=testCase.Folder,LogFilename="recover.log");
+            testCase.addTeardown(@() delete(view));
+            view.LogFolder = fullfile(testCase.Folder,"missing");
+            testCase.verifyWarning(@() testCase.Stack.addStatus("Info",Message="lost"), ...
+                "statusMgr:Output:ObserverFailure");
+            testCase.verifyEqual(view.LastError.identifier,'statusMgr:FileWriter:Open');
+            testCase.verifyEqual(testCase.Stack.CurrentStatus.Type,statusMgr.StatusType.Info);
+            testCase.verifyWarningFree(@() testCase.Stack.addStatus("Info",Message="also lost"));
+            view.LogFolder = string(testCase.Folder);
+            testCase.verifyWarningFree(@() testCase.Stack.addStatus("Info",Message="recovered"));
+            testCase.verifyTrue(contains(fileread(fullfile(testCase.Folder,"recover.log")),'recovered'));
+        end
+
+        function tIndependentLogsAppendToTheSameFile(testCase)
+            other = statusMgr.Stack;
+            testCase.addTeardown(@() delete(other));
+            first = statusMgr.view.FileLog(testCase.Stack,LogFolder=testCase.Folder, ...
+                LogFilename="shared.log",IncludeTimestamp=false,IncludeUser=false);
+            second = statusMgr.view.FileLog(other,LogFolder=testCase.Folder, ...
+                LogFilename="shared.log",IncludeTimestamp=false,IncludeUser=false);
+            testCase.addTeardown(@() delete(first));
+            testCase.addTeardown(@() delete(second));
+            testCase.Stack.addStatus("Info",Message="a");
+            other.addStatus("Info",Message="b");
+            testCase.Stack.addStatus("Info",Message="c");
+            testCase.verifyEqual(readlines(fullfile(testCase.Folder,"shared.log")), ...
+                ["[Info] a";"[Info] b";"[Info] c";""]);
+        end
+
+        function tDisconnectStopsLogUntilExplicitRebinding(testCase)
+            view = statusMgr.view.FileLog(testCase.Stack,LogFolder=testCase.Folder, ...
+                LogFilename="binding.log",IncludeTimestamp=false,IncludeUser=false);
+            testCase.addTeardown(@() delete(view));
+            testCase.Stack.addStatus("Info",Message="before");
+            view.close();
+            testCase.Stack.addStatus("Info",Message="hidden");
+            view.setStack(testCase.Stack);
+            testCase.Stack.addStatus("Info",Message="after");
+            testCase.verifyEqual(readlines(fullfile(testCase.Folder,"binding.log")), ...
+                ["[Info] before";"[Info] after";""]);
+        end
     end
+end
+
+function ending = nativeEnding()
+ending = string(newline);
+if ispc, ending = string(sprintf('\r\n')); end
+end
+
+function bytes = readBytes(filename)
+fileId = fopen(filename,'rb');
+cleanup = onCleanup(@() fclose(fileId));
+bytes = fread(fileId,Inf,'*uint8')';
 end
 

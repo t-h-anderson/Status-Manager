@@ -58,11 +58,11 @@ if mode == "ManagedWriter"
         statusMgr.util.StatusManager.writeData(groupName,"Results", ...
             sprintf('%8d %16.8e %16.8e\n',values(index,1),values(index,2),values(index,3)));
     end
-    counters = statusMgr.util.StatusManager.closeWriter(groupName,"Results");
+    counters = statusMgr.util.StatusManager.closeOutput(groupName,"Results");
     delete(cleanup);
     delete(stackCleanup);
 else
-    writer = statusMgr.internal.BufferedOutputWriter(filename, ...
+    writer = statusMgr.output.FileWriter(filename, ...
         BufferLimit=options.BufferLimit,FlushInterval=options.FlushInterval);
     cleanup = onCleanup(@() delete(writer));
     writer.open();

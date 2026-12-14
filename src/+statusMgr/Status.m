@@ -214,23 +214,25 @@ classdef Status < matlab.mixin.SetGet
                 return
             end
 
-            ID           = string([objs.ID])';
-            Identifier   = string([objs.Identifier])';
-            Title        = string([objs.Title])';
-            Timestamp    = [objs.Timestamp]';
-            User         = string([objs.User])';
-            IsVisible    = [objs.IsVisible]';
-            Type         = string([objs.Type])';
-            Message      = string([objs.Message])';
-            MessageShort = string([objs.MessageShort])';
-            Value        = [objs.Value]';
-            Data         = {objs.Data}';
-            IsTemporary  = [objs.IsTemporary]';
-            IsComplete   = [objs.IsComplete]';
+            statusIDs = string([objs.ID])';
+            identifiers = string([objs.Identifier])';
+            titles = string([objs.Title])';
+            timestamps = [objs.Timestamp]';
+            users = string([objs.User])';
+            visibility = [objs.IsVisible]';
+            types = string([objs.Type])';
+            messages = string([objs.Message])';
+            shortMessages = string([objs.MessageShort])';
+            values = [objs.Value]';
+            statusData = {objs.Data}';
+            temporaryFlags = [objs.IsTemporary]';
+            completeFlags = [objs.IsComplete]';
 
-            tbl = table(ID, Identifier, Title, Timestamp, User, ...
-                IsVisible, Type, Message, MessageShort, Value, Data, ...
-                IsTemporary, IsComplete);
+            tbl = table(statusIDs,identifiers,titles,timestamps,users, ...
+                visibility,types,messages,shortMessages,values,statusData, ...
+                temporaryFlags,completeFlags,VariableNames={'ID','Identifier', ...
+                'Title','Timestamp','User','IsVisible','Type','Message', ...
+                'MessageShort','Value','Data','IsTemporary','IsComplete'});
         end
 
         function delete(objs)

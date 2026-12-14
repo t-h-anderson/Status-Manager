@@ -1,3 +1,17 @@
+Update Version 2.0.0
+- Replace separate view and writer registries with named outputs
+- Require explicit output names for factories, lookup and removal; remove index-based view methods
+- Add Output and TextWriter contracts and a public FileWriter with strict scalar-text input
+- Share file-writing code between FileLog and result writers
+- Flush owned writers during normal removal, clear and shutdown; provide explicit abort
+- Reject reentrant writes and name replacement during finalization before changing data
+- Count accepted and successfully written data separately; detect skipped batch delivery
+- Rotate logs using complete UTF-8 byte counts and preserve native line endings
+- Retain observer failures in LastError without recursive status logging
+- Replace snapshot/restore with isolated registries that preserve pre-existing streams
+- Require checks and tests before packaging
+- See doc/MigratingTo2.md for migration examples
+
 Update Version 1.7.0
 - Running and RunningCancellable statuses are timed automatically from addition to completion or removal
 - timings and timeSpent query active and completed lifetimes by exact Identifier and Type; repeated identifiers group separate status occurrences

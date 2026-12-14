@@ -16,13 +16,13 @@ Requires MATLAB release R2025a or newer.
 
 Install Status Manager directly from the MATLAB Add-On Explorer, or install the `.mltbx` file manually:
 
-1. Download `StatusManager 1.7.0.mltbx` from the [releases](releases/) folder.
+1. Download `StatusManager 2.0.0.mltbx` from the [releases](releases/) folder.
 2. Double-click the file in MATLAB to open the Add-On installer and follow the prompts.
 
 **Programmatic installation** — to pin a specific version as a dependency of another project, copy `src/installStatusManager.m` into that project's startup script:
 
 ```matlab
-installStatusManager(RequiredVersion="1.7.0", ToolboxPath="dependencies")
+installStatusManager(RequiredVersion="2.0.0", ToolboxPath="dependencies")
 ```
 
 ## Getting Started
@@ -251,38 +251,52 @@ shows the elapsed time of that status. `Status.Message` remains the original
 text, and elapsed refreshes do not add entries to recording or file-log views.
 Timing records are available whether or not live display is enabled.
 
-## Named groups (StatusManager)
+## Named groups and outputs (StatusManager)
 
-`statusMgr.util.StatusManager` is a registry of named groups. Each group is a stack plus the views attached to it:
+`statusMgr.util.StatusManager` manages named groups. Each group contains a
+status stack and one registry of named outputs. Status views observe that
+stack; text writers receive explicit records. Both share ownership and
+cleanup rules through `statusMgr.output.Output`.
 
 ```matlab
 import statusMgr.util.StatusManager
-stack = StatusManager.make("Editor", PopupParent=fig, EnableCommandWindow=true);
-stack = StatusManager.get("Editor");               % the same stack, from anywhere
-StatusManager.addFileLog("Editor", LogFolder=logDir);
-StatusManager.addView("Editor", app.StatusBar);    % a view you created yourself
+stack = StatusManager.make("Editor");
+StatusManager.addPopup("Editor", "Popup", Parent=fig);
+StatusManager.addCommandWindow("Editor", "Terminal");
+StatusManager.addFileLog("Editor", "Log", LogFolder=logDir);
+StatusManager.addOutput("Editor", "StatusBar", app.StatusBar);
+log = StatusManager.getOutput("Editor", "Log");
+views = StatusManager.findOutputs("Editor", Class="statusMgr.internal.view.StatusViewInterface");
 ```
 
-**Ownership.** A group owns the views it creates (`make`, `addPopup`, `addCommandWindow`, `addFileLog`) and any view added with `addViewScoped(..., Delete=true)`. Views you pass to `addView` or `addViewScoped` stay yours.
+Output names are required and unique within each group. An instance can have
+only one registration; remove it before transferring it to another group.
+The factory methods create owned outputs. `addOutput` and `addOutputScoped`
+keep ownership with the caller unless `Owned=true` is supplied.
 
-| Operation | Owned views | Your views | Stack |
+| Operation | Owned output | Borrowed status view | Borrowed text writer |
 |---|---|---|---|
-| `removeView(name, idx)` | Deleted | Disconnected, still usable | Kept |
-| `removeViews(name, ..., Delete=false)` | Disconnected | Disconnected | Kept |
-| `removeViews(name, ..., Delete=true)` | Deleted | Deleted | Kept |
-| `clear(name)` / `clear()` | Disconnected now; deleted once the group is released | Disconnected | Kept |
-| `shutdown()` | Deleted | Disconnected | Deleted |
+| `removeOutput` | Close and delete | Disconnect if still bound to this group | Unregister and leave open |
+| `closeOutput` | Close and delete | Explicitly disconnect | Explicitly flush and close; keep the object |
+| `abortOutput` | Discard pending data and delete | Disconnect | Discard pending data and close; keep the object |
+| `clear` | Close and delete | Disconnect | Unregister and leave open |
+| `shutdown` | Close and delete | Disconnect | Unregister and leave open |
 
-A disconnected view stops listening and closes any dialog, progress bar or timer it was showing. Call `view.setStack(otherStack)` to reuse it. `clear` never deletes a stack, so a handle returned by `make` stays valid. `shutdown` is the only operation that destroys stacks. It acts on the groups registered at the time; groups removed earlier by `clear` are already inactive, and whoever still holds them controls their lifetime.
+`clear` retains stack handles. `shutdown` also deletes the registered groups'
+stacks. Both attempt every output, finish writers before disconnecting views,
+and report finalization failures after releasing resources. Names stay
+reserved until finalization finishes. Reentrant writes and finalization are
+rejected before changing records or registration.
 
-**Tests.** The hidden `snapshot()` and `restore(token)` methods isolate the registry between tests:
+A disconnected status view can be rebound with `setStack`. Destruction is
+best-effort release and discards pending writer bytes; use explicit close or
+normal manager cleanup to commit them and receive errors.
 
-```matlab
-token = statusMgr.util.StatusManager.snapshot();
-testCase.addTeardown(@() statusMgr.util.StatusManager.restore(token));
-```
+Tests use `StatusManager.isolate()` and retain its returned cleanup for their
+scope. It creates a fresh registry and restores the previous registry without
+closing or rebinding its outputs. File operations are not rolled back.
 
-`restore` reconnects the snapshotted groups' views to their original stacks without replaying log entries. Groups created since the snapshot are dropped and their views disconnected.
+See [Migrating to 2.0](doc/MigratingTo2.md) for the breaking API changes.
 
 ## Routing diagnostics
 
@@ -334,76 +348,76 @@ Views listen to the stack's `StatusUpdated` event. Its `statusMgr.monitorable.St
 
 - **Completion callbacks.** `status.complete()` runs every `CompletionFcn` and raises `Completed` even if one throws. Afterwards it rethrows the first failure, with any others attached as causes. `removeStatus` across several stacks finishes cleaning up every stack before it rethrows.
 - **Background progress.** Progress sent on a `ProgressQueue` updates the status and notifies views whether or not the status is on top. When the future finishes, the monitor waits up to 2 seconds for queued progress to be delivered before completing the status, so the final update is not lost. A queue shared with other producers cannot hold a status open indefinitely.
-- **Pending input on disconnect.** If an `InputField` or `Popup` that is collecting input for `requestInput` is disconnected (by `clear`, `removeView` or `shutdown`), the request is answered with its `DefaultValue` instead of waiting for the timeout.
+- **Pending input on disconnect.** If an `InputField` or `Popup` that is collecting input for `requestInput` is disconnected (by `clear`, `removeOutput` or `shutdown`), the request is answered with its `DefaultValue` instead of waiting for the timeout.
 - **Hidden figures.** Completed progress dialogs are cleaned up even while the parent figure is hidden.
 - **Command window output.** `CommandWindow` prints warnings to standard error without raising a MATLAB warning of its own. Identical consecutive messages collapse to dots (`ShowRepeatedAsDots`, on by default), except warnings and errors, which are always printed in full.
 
-## Buffered result writing
+## File outputs and buffered result writing
 
-Use `statusMgr.util.StatusManager` to manage a stream of result text. Each
-named group owns its file writers. The manager sends text directly to a
-writer and reports each batch write through the group's existing status
-stack. The file stays open throughout the run. Records keep their original
-order and UTF-8 bytes. Status notifications carry progress, not file data.
+`FileLog` formats status updates as text or JSON and writes through
+`statusMgr.output.FileWriter`. It appends and closes each accepted log record
+immediately, including the native line terminator. Filtering and suppression
+apply to statuses; refreshes do not repeat log entries. Rotation counts the
+complete UTF-8 record in bytes and keeps existing rotation suffixes intact.
+Observer failures appear in `LastError` and produce a warning once for each
+new failure. They are never published into the same stack as another status.
+
+Result writers preserve the exact supplied text, including its original
+newlines, without log metadata. The manager reports each batch through the
+existing stack. Progress reporting does not control delivery.
 
 ```matlab
 import statusMgr.util.StatusManager
-stack = StatusManager.make("Solver", EnableCommandWindow=true);
+stack = StatusManager.make("Solver");
+StatusManager.addCommandWindow("Solver", "Terminal");
 cleanup = onCleanup(@() StatusManager.clear("Solver"));
 StatusManager.addFileWriter("Solver", "Results", Filename="results.txt", ...
     BufferLimit=256*1024, FlushInterval=1);
 for k = 1:10000
     StatusManager.writeData("Solver", "Results", ...
         sprintf('%8d %16.8e\n', k, sin(k)));
-    % Call StatusManager.checkpointWriter("Solver", "Results") during
-    % calculation steps without output.
 end
-counts = StatusManager.closeWriter("Solver", "Results");
+counts = StatusManager.closeOutput("Solver", "Results");
 ```
 
-The defaults are a 256 KiB buffer and a one-second interval. Writing
-happens when the buffer reaches its size limit, at the next output call or
-checkpoint after the interval, or on `flushWriter`/`closeWriter`. This is a
-synchronous time check, so a long calculation without checkpoints can delay
-writing. A single record at least as large as the limit is written directly
-after draining earlier records. The manager creates a Running status only
-while a batch is written, then removes it to reveal any enclosing operation.
+The default buffer is 256 KiB and the interval is one second. Batches flush
+when the size limit is reached, at the next write or `checkpointOutput` after
+the interval, or on `flushOutput` and normal close. A large record drains
+previous records before writing directly. Calculation cancellation does not
+prevent an explicit final flush. No background flush timer runs.
 
-Writer names are unique within a group. Several writers can use the same
-status identifier without mixing their output. Ordinary statuses and
-elapsed-time refreshes never write result bytes. `addFileWriter` opens the
-destination immediately; `Mode="a"` appends instead of truncating it. A
-duplicate name is rejected before touching the file. After `closeWriter`,
-the name can be used again.
+`writeData` accepts scalar text, including a character vector, and rejects
+numeric values and text arrays. `outputStatistics` reports `AcceptedRecords`,
+`AcceptedBytes`, `WrittenBytes`, `WriteCount`, `OpenCount`, `PendingBytes`, and
+`PeakBufferedBytes`. Accepted data includes buffered records; successful
+writes are counted separately. A submission rejected while draining earlier
+records does not increase accepted counters. `closeOutput` returns the final
+counters for text writers.
 
-Writing statuses use `Identifier="output:write"` by default. Set another
-identifier when registering a writer, or suppress it through the stack to
-hide writing progress. Suppression never discards result bytes. `FileLog`
-continues to provide decorated application logs; result writers preserve
-the exact text supplied to `writeData` without adding newlines or metadata.
+File failures are reported and rethrown directly. A failed batch is never
+retried because it may have partly written. Normal removal, `clear`, and
+`shutdown` flush owned writers. Use `abortOutput` to discard pending data.
+Always close explicitly before returning or rethrowing when the caller needs
+to handle final-flush errors; errors raised by an `onCleanup` callback become
+MATLAB warnings.
 
-Always call `closeWriter` to flush the final batch and report write errors.
-On a handled calculation error, call it before rethrowing if the partial
-report should be kept. File errors are reported to the group's stack and
-rethrown directly to the caller. A failed batch cannot be retried, because a
-partial write could otherwise duplicate bytes. Close releases and unregisters
-the writer even when the final flush fails. Calculation cancellation does
-not prevent explicitly flushing the partial report.
+For a standalone writer, create `statusMgr.output.FileWriter(filename)`, call
+`open`, `writeText` or `fprintf`, and then `close`. `Mode="a"` on the manager
+factory appends instead of truncating. An open standalone writer must close
+or abort before reopening with `"w"`.
 
-`clear` and `shutdown` release owned writers immediately and discard pending
-records. Close writers first to keep the final records. The existing stack
-and view ownership rules still apply. `writerStatistics` returns `Records`,
-`Bytes`, `OpenCount`, `WriteCount`, `PeakBufferedBytes`, and `PendingBytes`.
-`closeWriter` returns the final counters. Buffer counters cover payload bytes,
-not total MATLAB object memory.
+From a checkout, run `benchmarkBufferedStatusWriter` for a comparison of the
+standalone and managed paths. It checks the complete output of 10,000 records
+over two warmups and five measured rounds. Results go to
+`test/artifacts/buffered-status-performance/`. Timing includes construction,
+formatting, status reporting and finalization. Close does not establish
+persistence to physical storage.
 
-From a source checkout with `src/` and `test/` on the MATLAB path, run
-`benchmarkBufferedStatusWriter` for an isolated comparison against direct
-buffering. It uses 10,000 numerical records, two warmups and five measured
-rounds, rotates writer order, and checks complete output after every run.
-Results are saved under `test/artifacts/buffered-status-performance/`.
-Timings include construction, opening, formatting, status reporting and final
-close. File close does not establish persistence to physical storage.
+## Building the toolbox
+
+Open the MATLAB project and run `buildtool package` at the repository root.
+The build runs source checks, all tests, then packages the toolbox under
+`releases/`. Package creation stops if either checks or tests fail.
 
 ## Examples
 

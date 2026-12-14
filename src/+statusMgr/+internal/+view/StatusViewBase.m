@@ -80,6 +80,21 @@ classdef (Abstract) StatusViewBase < ...
     methods
 
         function standardDisplay(obj, eventData)
+            %STANDARDDISPLAY Observe an update and retain any delivery failure.
+            arguments
+                obj (1,1)
+                eventData = []
+            end
+            try
+                obj.displayUpdate(eventData);
+            catch cause
+                if obj.rememberFailure(cause)
+                    warning("statusMgr:Output:ObserverFailure","%s",cause.message);
+                end
+            end
+        end
+
+        function displayUpdate(obj, eventData)
             % Method for displaying the status supplied to the Stack manager
             arguments
                 obj (1,1)
