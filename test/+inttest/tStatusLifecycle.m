@@ -8,9 +8,8 @@ classdef tStatusLifecycle < matlab.uitest.TestCase
     end
     methods (TestMethodSetup)
         function isolateRegistry(testCase)
-            token = statusMgr.util.StatusManager.snapshot();
-            testCase.addTeardown(@() statusMgr.util.StatusManager.restore(token));
-            statusMgr.util.StatusManager.clear();
+            isolation = statusMgr.util.StatusManager.isolate();
+            testCase.addTeardown(@() delete(isolation));
             testCase.addTeardown(@() statusMgr.util.StatusManager.shutdown());
         end
     end
@@ -338,15 +337,14 @@ classdef tStatusLifecycle < matlab.uitest.TestCase
             stack = statusMgr.util.StatusManager.make("shutdown");
             statusMgr.util.StatusManager.shutdown();
             testCase.verifyFalse(isvalid(stack));
-            token = statusMgr.util.StatusManager.snapshot();
-            testCase.verifyFalse(token.hasInstance);
             testCase.verifyWarningFree(@() statusMgr.util.StatusManager.shutdown());
         end
 
 
         function tRegistryClearReleasesOwnedResources(testCase)
-            stack = statusMgr.util.StatusManager.make("lifecycle", EnableCommandWindow=true);
-            views = statusMgr.util.StatusManager.get("lifecycle", Type="Views");
+            stack = statusMgr.util.StatusManager.make("lifecycle");
+            statusMgr.util.StatusManager.addCommandWindow("lifecycle","Terminal");
+            views = statusMgr.util.StatusManager.findOutputs("lifecycle");
             statusMgr.util.StatusManager.clear("lifecycle");
             testCase.verifyTrue(isvalid(stack));
             testCase.verifyFalse(any(isvalid(views)));
@@ -498,10 +496,10 @@ classdef tStatusLifecycle < matlab.uitest.TestCase
             testCase.addTeardown(@() delete(other));
             view = statusMgr.view.RecordingView(other);
             testCase.addTeardown(@() delete(view));
-            statusMgr.util.StatusManager.addView("borrowed", view);
-            statusMgr.util.StatusManager.removeView("borrowed", 1);
+            statusMgr.util.StatusManager.addOutput("borrowed", "History", view);
+            statusMgr.util.StatusManager.removeOutput("borrowed", "History");
             testCase.verifyTrue(isvalid(view));
-            cleanup = statusMgr.util.StatusManager.addViewScoped("borrowed", view); %#ok<NASGU>
+            cleanup = statusMgr.util.StatusManager.addOutputScoped("borrowed", "History", view); %#ok<NASGU>
             statusMgr.util.StatusManager.clear("borrowed");
             clear cleanup
             testCase.verifyTrue(isvalid(view));
@@ -509,14 +507,15 @@ classdef tStatusLifecycle < matlab.uitest.TestCase
             delete(stack);
         end
 
-        function tSnapshotRestoreKeepsStackHandles(testCase)
-            stack = statusMgr.util.StatusManager.make("kept", EnableCommandWindow=true);
-            views = statusMgr.util.StatusManager.get("kept", Type="Views");
-            token = statusMgr.util.StatusManager.snapshot();
+        function tIsolationKeepsStackHandles(testCase)
+            stack = statusMgr.util.StatusManager.make("kept");
+            statusMgr.util.StatusManager.addCommandWindow("kept","Terminal");
+            views = statusMgr.util.StatusManager.findOutputs("kept");
+            isolated = statusMgr.util.StatusManager.isolate();
             statusMgr.util.StatusManager.clear();
             testCase.verifyTrue(isvalid(stack));
-            statusMgr.util.StatusManager.restore(token);
-            testCase.verifyEqual(statusMgr.util.StatusManager.get("kept"), stack);
+            delete(isolated);
+            testCase.verifyEqual(statusMgr.util.StatusManager.get("kept"),stack);
             testCase.verifyTrue(all(isvalid(views)));
         end
 
@@ -582,7 +581,7 @@ classdef tStatusLifecycle < matlab.uitest.TestCase
             testCase.addTeardown(@() delete(other));
             view = statusMgr.view.RecordingView(stack);
             testCase.addTeardown(@() delete(view));
-            cleanup = statusMgr.util.StatusManager.addViewScoped("borrowedShutdown", view); %#ok<NASGU>
+            cleanup = statusMgr.util.StatusManager.addOutputScoped("borrowedShutdown", "History", view); %#ok<NASGU>
 
             statusMgr.util.StatusManager.shutdown();
             clear cleanup
@@ -601,7 +600,7 @@ classdef tStatusLifecycle < matlab.uitest.TestCase
             stack = statusMgr.util.StatusManager.make("borrowedPopup");
             popup = statusMgr.view.Popup(figure, stack);
             testCase.addTeardown(@() delete(popup));
-            statusMgr.util.StatusManager.addView("borrowedPopup", popup);
+            statusMgr.util.StatusManager.addOutput("borrowedPopup", "Popup", popup);
             stack.addStatus("Running", Value=0.1);
             dialog = popup.ProgressDlg;
             timer = popup.CancelTimer;
@@ -616,11 +615,12 @@ classdef tStatusLifecycle < matlab.uitest.TestCase
         end
 
         function tRetainedClearedGroupStopsLoggingImmediately(testCase, clearGroup)
-            stack = statusMgr.util.StatusManager.make("retained", EnableCommandWindow=true);
+            stack = statusMgr.util.StatusManager.make("retained");
+            statusMgr.util.StatusManager.addCommandWindow("retained","Terminal");
             testCase.addTeardown(@() delete(stack));
             group = statusMgr.util.StatusManager.get("retained", Type="StatusManagerGroup");
             testCase.addTeardown(@() delete(group));
-            view = group.Views;
+            view = group.getOutput("Terminal");
             evalc('stack.addStatus("Running", Message="working");');
             timer = view.RunningTimer;
 
@@ -632,73 +632,66 @@ classdef tStatusLifecycle < matlab.uitest.TestCase
             testCase.verifyEmpty(evalc('stack.addStatus("Info", Message="after shutdown");'));
         end
 
-        function tSnapshotRestoreReconnectsWithoutReplayingLog(testCase)
+        function tIsolationKeepsLogAttachedWithoutReplaying(testCase)
             stack = statusMgr.util.StatusManager.make("restoreLog");
             view = statusMgr.view.RecordingView(stack);
             testCase.addTeardown(@() delete(view));
-            statusMgr.util.StatusManager.addView("restoreLog", view);
-            stack.addStatus("Info", Message="before");
-            token = statusMgr.util.StatusManager.snapshot();
+            statusMgr.util.StatusManager.addOutput("restoreLog","History",view);
+            stack.addStatus("Info",Message="before");
+            isolated = statusMgr.util.StatusManager.isolate();
             statusMgr.util.StatusManager.clear();
-            stack.addStatus("Info", Message="while detached");
-
-            statusMgr.util.StatusManager.restore(token);
-
-            testCase.verifyEqual(view.Stack, stack);
-            testCase.verifyEqual(view.RecordedStatuses.Message, "before");
-            stack.addStatus("Info", Message="after");
-            testCase.verifyEqual(view.RecordedStatuses.Message, ["before"; "after"]);
+            stack.addStatus("Info",Message="while isolated");
+            delete(isolated);
+            testCase.verifyEqual(view.Stack,stack);
+            testCase.verifyEqual(view.RecordedStatuses.Message,["before";"while isolated"]);
+            stack.addStatus("Info",Message="after");
+            testCase.verifyEqual(view.RecordedStatuses.Message,["before";"while isolated";"after"]);
         end
 
-        function tSnapshotRestoreRecreatesVisibleProgress(testCase)
+        function tIsolationKeepsVisibleProgress(testCase)
             figure = uifigure();
             testCase.addTeardown(@() delete(figure));
-            stack = statusMgr.util.StatusManager.make("restorePopup", PopupParent=figure);
-            popup = statusMgr.util.StatusManager.get("restorePopup", Type="Views");
-            running = stack.addStatus("Running", Value=0.1);
+            stack = statusMgr.util.StatusManager.make("restorePopup");
+            statusMgr.util.StatusManager.addPopup("restorePopup","Popup",Parent=figure);
+            popup = statusMgr.util.StatusManager.getOutput("restorePopup","Popup");
+            running = stack.addStatus("Running",Value=0.1);
             dialog = popup.ProgressDlg;
-            token = statusMgr.util.StatusManager.snapshot();
+            isolated = statusMgr.util.StatusManager.isolate();
             statusMgr.util.StatusManager.clear();
-            testCase.verifyFalse(isvalid(dialog));
-            stack.updateStatus(running, Value=0.8);
-
-            statusMgr.util.StatusManager.restore(token);
-
-            testCase.verifyTrue(isvalid(popup.ProgressDlg));
-            testCase.verifyEqual(popup.ProgressDlg.Value, 0.8);
-            testCase.verifyEqual(popup.Stack, stack);
-        end
-
-        function tRestoreDoesNotDisturbUnchangedGroupDisplay(testCase)
-            figure = uifigure();
-            testCase.addTeardown(@() delete(figure));
-            stack = statusMgr.util.StatusManager.make("unchanged", PopupParent=figure);
-            popup = statusMgr.util.StatusManager.get("unchanged", Type="Views");
-            stack.addStatus("Running", Value=0.4);
-            dialog = popup.ProgressDlg;
-            token = statusMgr.util.StatusManager.snapshot();
-            statusMgr.util.StatusManager.make("temporary");
-
-            statusMgr.util.StatusManager.restore(token);
-
             testCase.verifyTrue(isvalid(dialog));
-            testCase.verifyEqual(popup.ProgressDlg, dialog);
-            testCase.verifyEqual(dialog.Value, 0.4);
+            stack.updateStatus(running,Value=0.8);
+            delete(isolated);
+            testCase.verifyEqual(popup.ProgressDlg,dialog);
+            testCase.verifyEqual(dialog.Value,0.8);
+            testCase.verifyEqual(popup.Stack,stack);
         end
 
-        function tRestoreDisconnectsDiscardedRetainedGroup(testCase)
-            token = statusMgr.util.StatusManager.snapshot();
+        function tIsolationDoesNotDisturbUnchangedDisplay(testCase)
+            figure = uifigure();
+            testCase.addTeardown(@() delete(figure));
+            stack = statusMgr.util.StatusManager.make("unchanged");
+            statusMgr.util.StatusManager.addPopup("unchanged","Popup",Parent=figure);
+            popup = statusMgr.util.StatusManager.getOutput("unchanged","Popup");
+            stack.addStatus("Running",Value=0.4);
+            dialog = popup.ProgressDlg;
+            isolated = statusMgr.util.StatusManager.isolate();
+            statusMgr.util.StatusManager.make("temporary");
+            delete(isolated);
+            testCase.verifyTrue(isvalid(dialog));
+            testCase.verifyEqual(popup.ProgressDlg,dialog);
+            testCase.verifyEqual(dialog.Value,0.4);
+        end
+
+        function tIsolationClosesDiscardedGroups(testCase)
+            isolated = statusMgr.util.StatusManager.isolate();
             stack = statusMgr.util.StatusManager.make("discarded");
-            testCase.addTeardown(@() delete(stack));
-            group = statusMgr.util.StatusManager.get("discarded", Type="StatusManagerGroup");
-            testCase.addTeardown(@() delete(group));
+            group = statusMgr.util.StatusManager.get("discarded",Type="StatusManagerGroup");
             view = statusMgr.view.RecordingView(stack);
             testCase.addTeardown(@() delete(view));
-            group.addView(view);
-
-            statusMgr.util.StatusManager.restore(token);
-
-            stack.addStatus("Info", Message="discarded");
+            group.addOutput("History",view);
+            delete(isolated);
+            testCase.verifyFalse(isvalid(stack));
+            testCase.verifyFalse(isvalid(group));
             testCase.verifyEmpty(view.RecordedStatuses);
             testCase.verifyEmpty(view.Stack);
         end
@@ -710,9 +703,9 @@ classdef tStatusLifecycle < matlab.uitest.TestCase
             testCase.addTeardown(@() delete(stack));
             view = statusMgr.view.RecordingView(stack);
             testCase.addTeardown(@() delete(view));
-            group.addView(view);
+            group.addOutput("History", view);
 
-            group.removeView(1);
+            group.removeOutput("History");
             stack.addStatus("Info", Message="removed");
 
             testCase.verifyTrue(isvalid(view));

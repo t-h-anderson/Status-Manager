@@ -1,409 +1,173 @@
 classdef tStatusManager < matlab.unittest.TestCase
-    % Tests for the StatusManager singleton registry.
-    %
-    % Each test method gets a clean slate: the teardown added in
-    % TestMethodSetup calls clear() with no arguments to reset the
-    % singleton's dictionary before the next test runs.
-
+    properties
+        Filename
+    end
     methods (TestMethodSetup)
-        function saveState(testCase)
-            % Capture the singleton and its Groups dictionary before the
-            % test runs, then restore both afterwards. This leaves any
-            % pre-existing singleton completely intact.
-            token = statusMgr.util.StatusManager.snapshot();
-            testCase.addTeardown(@() statusMgr.util.StatusManager.restore(token))
-            % Runs before the restore above (teardowns are LIFO): dispose
-            % any views the test left in the singleton so they don't linger
-            % to session teardown. restore() then reinstates the snapshot.
-            testCase.addTeardown(@() statusMgr.util.StatusManager.clear())
+        function setup(testCase)
+            fixture = testCase.applyFixture(matlab.unittest.fixtures.WorkingFolderFixture);
+            testCase.Filename = string(fullfile(fixture.Folder,"results.txt"));
+            isolation = statusMgr.util.StatusManager.isolate();
+            testCase.addTeardown(@() delete(isolation));
         end
     end
-
     methods (Test)
-
-        % --- make -----------------------------------------------------------
-
         function tMakeReturnsStack(testCase)
-            % make() returns the Stack for the group, not the group itself.
-            stack = statusMgr.util.StatusManager.make();
-            testCase.assertClass(stack, 'statusMgr.Stack')
+            stack = statusMgr.util.StatusManager.make("Editor");
+            testCase.verifyClass(stack,"statusMgr.Stack");
+            testCase.verifyEqual(statusMgr.util.StatusManager.make("Editor"),stack);
+            testCase.verifyEmpty(statusMgr.util.StatusManager.findOutputs("Editor"));
         end
-
-        function tMakeNoArgEquivalentToDefault(testCase)
-            % make() and make("Default") return the same Stack.
-            s1 = statusMgr.util.StatusManager.make();
-            s2 = statusMgr.util.StatusManager.make("Default");
-            testCase.verifyEqual(s1, s2)
+        function tGetDefaultAndNamedGroups(testCase)
+            first = statusMgr.util.StatusManager.get();
+            second = statusMgr.util.StatusManager.make("Editor");
+            testCase.verifyNotEqual(first,second);
+            testCase.verifyEqual(statusMgr.util.StatusManager.get("Editor"),second);
+            testCase.verifyClass(statusMgr.util.StatusManager.get("Editor",Type="StatusManagerGroup"), ...
+                "statusMgr.util.StatusManagerGroup");
+            testCase.verifyError(@() statusMgr.util.StatusManager.get("Missing"), ...
+                "statusMgr:StatusManager:unknownGroup");
         end
-
-        function tMakeIsIdempotent(testCase)
-            % Calling make() twice returns the same Stack unchanged.
-            s1 = statusMgr.util.StatusManager.make();
-            s2 = statusMgr.util.StatusManager.make();
-            testCase.verifyEqual(s1, s2)
+        function tNamedFactoriesShareRegistry(testCase)
+            import statusMgr.util.StatusManager
+            StatusManager.make("Editor");
+            StatusManager.addCommandWindow("Editor","Terminal",ShowRunning=false);
+            StatusManager.addFileLog("Editor","Log",LogFolder=fileparts(testCase.Filename), ...
+                Format="json-lines",LogFilename="status.jsonl");
+            StatusManager.addFileWriter("Editor","Results",Filename=testCase.Filename);
+            testCase.verifyNumElements(StatusManager.findOutputs("Editor"),3);
+            testCase.verifyClass(StatusManager.getOutput("Editor","Terminal"),"statusMgr.view.CommandWindow");
+            testCase.verifyClass(StatusManager.getOutput("Editor","Results"),"statusMgr.output.FileWriter");
+            testCase.verifyTrue(StatusManager.hasOutput("Editor","Log"));
+            testCase.verifyNumElements(StatusManager.findOutputs("Editor",Class="statusMgr.output.TextWriter"),1);
         end
-
-        function tMakeNamedGroup(testCase)
-            stack = statusMgr.util.StatusManager.make("MyGroup");
-            testCase.assertClass(stack, 'statusMgr.Stack')
+        function tNamedPopupFactory(testCase)
+            import statusMgr.util.StatusManager
+            figure = uifigure(Visible="off");
+            testCase.addTeardown(@() delete(figure));
+            StatusManager.make("Editor");
+            StatusManager.addPopup("Editor","Popup",Parent=figure);
+            testCase.verifyEqual(StatusManager.getOutput("Editor","Popup").Parent,figure);
         end
-
-        function tMakeDistinctNamedGroupsHaveSeparateStacks(testCase)
-            s1 = statusMgr.util.StatusManager.make("Group1");
-            s2 = statusMgr.util.StatusManager.make("Group2");
-            testCase.verifyNotEqual(s1, s2)
+        function tFactoriesRejectDuplicatesBeforeTouchingFile(testCase)
+            import statusMgr.util.StatusManager
+            StatusManager.make("Editor");
+            StatusManager.addFileWriter("Editor","Results",Filename=testCase.Filename,FlushInterval=60);
+            StatusManager.writeData("Editor","Results","kept");
+            testCase.verifyError(@() StatusManager.addFileLog("Editor","Results", ...
+                LogFolder=fileparts(testCase.Filename),LogFilename="results.txt"), ...
+                "statusMgr:StatusManagerGroup:DuplicateOutput");
+            StatusManager.closeOutput("Editor","Results");
+            testCase.verifyEqual(fileread(testCase.Filename),'kept');
         end
-
-        function tMakeWithCommandWindow(testCase)
-            statusMgr.util.StatusManager.make(EnableCommandWindow=true);
-            smg = statusMgr.util.StatusManager.get(Type="StatusManagerGroup");
-            testCase.addTeardown(@() delete(smg.Views))
-
-            testCase.assertSize(smg.Views, [1 1])
-            testCase.assertClass(smg.Views(1), 'statusMgr.view.CommandWindow')
+        function tBorrowedObserverCanBeTransferred(testCase)
+            import statusMgr.util.StatusManager
+            first = StatusManager.make("First");
+            second = StatusManager.make("Second");
+            view = statusMgr.view.RecordingView(first);
+            testCase.addTeardown(@() delete(view));
+            StatusManager.addOutput("First","History",view);
+            testCase.verifyError(@() StatusManager.addOutput("Second","History",view), ...
+                "statusMgr:Output:Registered");
+            StatusManager.removeOutput("First","History");
+            StatusManager.addOutput("Second","History",view);
+            testCase.verifyEqual(view.Stack,second);
         end
-
-        function tMakeWithFileLog(testCase)
-            import matlab.unittest.fixtures.WorkingFolderFixture
-            fx = testCase.applyFixture(WorkingFolderFixture);
-
-            statusMgr.util.StatusManager.make(LogFolder=fx.Folder);
-            smg = statusMgr.util.StatusManager.get(Type="StatusManagerGroup");
-
-            testCase.assertSize(smg.Views, [1 1])
-            testCase.assertClass(smg.Views(1), 'statusMgr.view.FileLog')
+        function tClearKeepsStacksAndClosesOwnedOutputs(testCase)
+            import statusMgr.util.StatusManager
+            stack = StatusManager.make("Editor");
+            testCase.addTeardown(@() delete(stack));
+            StatusManager.addFileWriter("Editor","Results",Filename=testCase.Filename,FlushInterval=60);
+            StatusManager.writeData("Editor","Results","kept");
+            writer = StatusManager.getOutput("Editor","Results");
+            StatusManager.clear("Editor");
+            testCase.verifyTrue(isvalid(stack));
+            testCase.verifyFalse(isvalid(writer));
+            testCase.verifyEqual(fileread(testCase.Filename),'kept');
         end
-
-        function tMakeWithMissingLogFolderCreatesNoFileLog(testCase)
-            % Default LogFolder=string(nan) suppresses FileLog creation.
-            statusMgr.util.StatusManager.make();
-            smg = statusMgr.util.StatusManager.get(Type="StatusManagerGroup");
-            testCase.assertSize(smg.Views, [1 0])
+        function tClearNamedGroupLeavesOthers(testCase)
+            import statusMgr.util.StatusManager
+            first = StatusManager.make("First");
+            testCase.addTeardown(@() delete(first));
+            second = StatusManager.make("Second");
+            StatusManager.clear("First");
+            testCase.verifyEqual(StatusManager.get("Second"),second);
+            testCase.verifyError(@() StatusManager.clear("Missing"),"statusMgr:StatusManager:unknownGroup");
         end
-
-        function tMakeOnExistingGroupReturnsItUnchanged(testCase)
-            % Second make() call with different args returns the original
-            % Stack; the group's Views are not modified.
-            s1 = statusMgr.util.StatusManager.make("MyGroup");
-            s2 = statusMgr.util.StatusManager.make("MyGroup", EnableCommandWindow=true);
-
-            testCase.verifyEqual(s1, s2)
-            smg = statusMgr.util.StatusManager.get("MyGroup", Type="StatusManagerGroup");
-            testCase.assertSize(smg.Views, [1 0])
+        function tShutdownFlushesBeforeDeletingStacks(testCase)
+            import statusMgr.util.StatusManager
+            stack = StatusManager.make("Editor");
+            StatusManager.addFileWriter("Editor","Results",Filename=testCase.Filename,FlushInterval=60);
+            StatusManager.writeData("Editor","Results","kept");
+            StatusManager.shutdown();
+            testCase.verifyFalse(isvalid(stack));
+            testCase.verifyEqual(fileread(testCase.Filename),'kept');
+            testCase.verifyWarningFree(@() StatusManager.shutdown());
         end
-
-        % --- get ------------------------------------------------------------
-
-        function tGetDefaultReturnsStack(testCase)
-            statusMgr.util.StatusManager.make();
-            result = statusMgr.util.StatusManager.get();
-            testCase.assertClass(result, 'statusMgr.Stack')
+        function tScopedRegistrationKeepsBorrowedObserver(testCase)
+            import statusMgr.util.StatusManager
+            stack = StatusManager.make("Editor");
+            view = statusMgr.view.RecordingView(stack);
+            testCase.addTeardown(@() delete(view));
+            cleanup = StatusManager.addOutputScoped("Editor","History",view);
+            delete(cleanup);
+            testCase.verifyFalse(StatusManager.hasOutput("Editor","History"));
+            testCase.verifyTrue(isvalid(view));
+            testCase.verifyEmpty(view.Stack);
         end
-
-        function tGetAutoCreatesDefaultGroup(testCase)
-            % get() with no args creates "Default" if it does not exist.
-            result = statusMgr.util.StatusManager.get();
-            testCase.assertClass(result, 'statusMgr.Stack')
+        function tIsolationKeepsActiveWriterAndObserver(testCase)
+            import statusMgr.util.StatusManager
+            stack = StatusManager.make("Existing");
+            StatusManager.addFileWriter("Existing","Results",Filename=testCase.Filename,FlushInterval=60);
+            writer = StatusManager.getOutput("Existing","Results");
+            view = statusMgr.view.RecordingView(stack);
+            testCase.addTeardown(@() delete(view));
+            StatusManager.addOutput("Existing","History",view);
+            StatusManager.writeData("Existing","Results","before");
+            isolated = StatusManager.isolate();
+            StatusManager.make("Temporary");
+            StatusManager.clear();
+            testCase.verifyTrue(writer.IsOpen);
+            stack.addStatus("Info",Message="still attached");
+            delete(isolated);
+            testCase.verifyEqual(StatusManager.get("Existing"),stack);
+            testCase.verifyEqual(StatusManager.getOutput("Existing","Results"),writer);
+            testCase.verifyEqual(view.RecordedStatuses.Message,"still attached");
+            StatusManager.writeData("Existing","Results","after");
+            StatusManager.closeOutput("Existing","Results");
+            testCase.verifyEqual(fileread(testCase.Filename),'beforeafter');
         end
-
-        function tGetTypeStack(testCase)
-            statusMgr.util.StatusManager.make("MyGroup");
-            result = statusMgr.util.StatusManager.get("MyGroup", Type="Stack");
-            testCase.assertClass(result, 'statusMgr.Stack')
+        function tBusyPrecheckLeavesAllGroupsIntact(testCase)
+            import statusMgr.util.StatusManager
+            StatusManager.make("First");
+            StatusManager.make("Second");
+            probe = unittest.helpers.OutputProbe;
+            output = unittest.helpers.ProbeOutput(probe);
+            output.Busy = true;
+            testCase.addTeardown(@() delete(output));
+            StatusManager.addOutput("Second","Busy",unittest.helpers.ProbeOutput(probe));
+            busy = StatusManager.getOutput("Second","Busy");
+            busy.Busy = true;
+            testCase.verifyError(@() StatusManager.clear(),"statusMgr:Output:Busy");
+            testCase.verifyClass(StatusManager.get("First"),"statusMgr.Stack");
+            testCase.verifyTrue(StatusManager.hasOutput("Second","Busy"));
+            busy.Busy = false;
         end
-
-        function tGetTypeStatusManagerGroup(testCase)
-            statusMgr.util.StatusManager.make("MyGroup");
-            result = statusMgr.util.StatusManager.get("MyGroup", Type="StatusManagerGroup");
-            testCase.assertClass(result, 'statusMgr.util.StatusManagerGroup')
+        function tClearAttemptsOtherGroupsAfterCloseFailure(testCase)
+            import statusMgr.util.StatusManager
+            first = StatusManager.make("First");
+            second = StatusManager.make("Second");
+            testCase.addTeardown(@() delete(first));
+            testCase.addTeardown(@() delete(second));
+            probe = unittest.helpers.OutputProbe;
+            failing = unittest.helpers.ProbeOutput(probe);
+            failing.FailClose = true;
+            StatusManager.addOutput("First","Failing",failing,Owned=true);
+            StatusManager.addFileWriter("Second","Results",Filename=testCase.Filename,FlushInterval=60);
+            StatusManager.writeData("Second","Results","kept");
+            testCase.verifyError(@() StatusManager.clear(),"test:Output:Close");
+            testCase.verifyEqual(probe.CloseCount,1);
+            testCase.verifyEqual(fileread(testCase.Filename),'kept');
+            testCase.verifyError(@() StatusManager.get("Second"),"statusMgr:StatusManager:unknownGroup");
         end
-
-        function tGetTypeViews(testCase)
-            statusMgr.util.StatusManager.make("MyGroup");
-            result = statusMgr.util.StatusManager.get("MyGroup", Type="Views");
-            testCase.assertSize(result, [1 0])
-        end
-
-        function tGetStackMatchesMakeStack(testCase)
-            makeStack = statusMgr.util.StatusManager.make("MyGroup");
-            getStack  = statusMgr.util.StatusManager.get("MyGroup");
-            testCase.verifyEqual(makeStack, getStack)
-        end
-
-        function tGetUnknownGroupErrors(testCase)
-            testCase.verifyError( ...
-                @() statusMgr.util.StatusManager.get("NonExistent"), ...
-                'statusMgr:StatusManager:unknownGroup')
-        end
-
-        % --- clear ----------------------------------------------------------
-
-        function tClearAllGroups(testCase)
-            statusMgr.util.StatusManager.make("A");
-            statusMgr.util.StatusManager.make("B");
-
-            statusMgr.util.StatusManager.clear();
-
-            testCase.verifyError( ...
-                @() statusMgr.util.StatusManager.get("A"), ...
-                'statusMgr:StatusManager:unknownGroup')
-            testCase.verifyError( ...
-                @() statusMgr.util.StatusManager.get("B"), ...
-                'statusMgr:StatusManager:unknownGroup')
-        end
-
-        function tClearNamedGroupLeavesOthersIntact(testCase)
-            statusMgr.util.StatusManager.make("A");
-            statusMgr.util.StatusManager.make("B");
-
-            statusMgr.util.StatusManager.clear("A");
-
-            testCase.verifyError( ...
-                @() statusMgr.util.StatusManager.get("A"), ...
-                'statusMgr:StatusManager:unknownGroup')
-            testCase.assertClass( ...
-                statusMgr.util.StatusManager.get("B"), 'statusMgr.Stack')
-        end
-
-        function tClearUnknownGroupErrors(testCase)
-            testCase.verifyError( ...
-                @() statusMgr.util.StatusManager.clear("NonExistent"), ...
-                'statusMgr:StatusManager:unknownGroup')
-        end
-
-        function tClearThenMakeCreatesNewStack(testCase)
-            % After clearing a group, make() produces a fresh Stack.
-            s1 = statusMgr.util.StatusManager.make("MyGroup");
-            statusMgr.util.StatusManager.clear("MyGroup");
-            s2 = statusMgr.util.StatusManager.make("MyGroup");
-            testCase.verifyNotEqual(s1, s2)
-        end
-
-        % --- addCommandWindow / addFileLog / addView / removeView -----------
-
-        function tAddCommandWindow(testCase)
-            statusMgr.util.StatusManager.make("MyGroup");
-            statusMgr.util.StatusManager.addCommandWindow("MyGroup");
-
-            views = statusMgr.util.StatusManager.get("MyGroup", Type="Views");
-            testCase.assertSize(views, [1 1])
-            testCase.assertClass(views(1), 'statusMgr.view.CommandWindow')
-        end
-
-        function tAddCommandWindowDefaultGroup(testCase)
-            % No name argument operates on the "Default" group,
-            % creating it automatically if needed.
-            statusMgr.util.StatusManager.addCommandWindow();
-
-            views = statusMgr.util.StatusManager.get(Type="Views");
-            testCase.assertSize(views, [1 1])
-            testCase.assertClass(views(1), 'statusMgr.view.CommandWindow')
-        end
-
-        function tAddFileLog(testCase)
-            import matlab.unittest.fixtures.WorkingFolderFixture
-            fx = testCase.applyFixture(WorkingFolderFixture);
-
-            statusMgr.util.StatusManager.make("MyGroup");
-            statusMgr.util.StatusManager.addFileLog("MyGroup", LogFolder=fx.Folder);
-
-            views = statusMgr.util.StatusManager.get("MyGroup", Type="Views");
-            testCase.assertSize(views, [1 1])
-            testCase.assertClass(views(1), 'statusMgr.view.FileLog')
-        end
-
-        function tAddExistingView(testCase)
-            % addView reconnects an existing view to the group's Stack.
-            stack = statusMgr.util.StatusManager.make("MyGroup");
-            view = statusMgr.view.CommandWindow(statusMgr.Stack());
-            testCase.addTeardown(@() delete(view))
-
-            statusMgr.util.StatusManager.addView("MyGroup", view);
-
-            views = statusMgr.util.StatusManager.get("MyGroup", Type="Views");
-            testCase.assertSize(views, [1 1])
-            testCase.verifyEqual(view.Stack, stack)
-        end
-
-        function tRemoveView(testCase)
-            statusMgr.util.StatusManager.make("MyGroup");
-            statusMgr.util.StatusManager.addCommandWindow("MyGroup");
-
-            statusMgr.util.StatusManager.removeView("MyGroup", 1);
-
-            views = statusMgr.util.StatusManager.get("MyGroup", Type="Views");
-            testCase.assertSize(views, [1 0])
-        end
-
-        % --- findViews / hasView / removeViews / addViewScoped --------------
-
-        function tFindViewsByClass(testCase)
-            statusMgr.util.StatusManager.make("MyGroup");
-            statusMgr.util.StatusManager.addCommandWindow("MyGroup");
-
-            found = statusMgr.util.StatusManager.findViews("MyGroup", ...
-                Class="statusMgr.view.CommandWindow");
-            testCase.assertSize(found, [1 1])
-            testCase.assertClass(found(1), 'statusMgr.view.CommandWindow')
-        end
-
-        function tHasView(testCase)
-            statusMgr.util.StatusManager.make("MyGroup");
-            statusMgr.util.StatusManager.addCommandWindow("MyGroup");
-
-            testCase.verifyTrue(statusMgr.util.StatusManager.hasView("MyGroup", ...
-                Class="statusMgr.view.CommandWindow"))
-            testCase.verifyFalse(statusMgr.util.StatusManager.hasView("MyGroup", ...
-                Class="statusMgr.view.Popup"))
-        end
-
-        function tRemoveViewsByClassWithDelete(testCase)
-            statusMgr.util.StatusManager.make("MyGroup");
-            statusMgr.util.StatusManager.addCommandWindow("MyGroup");
-            view = statusMgr.util.StatusManager.get("MyGroup", Type="Views");
-
-            statusMgr.util.StatusManager.removeViews("MyGroup", ...
-                Class="statusMgr.view.CommandWindow", Delete=true);
-
-            views = statusMgr.util.StatusManager.get("MyGroup", Type="Views");
-            testCase.assertSize(views, [1 0])
-            testCase.verifyFalse(isvalid(view(1)))
-        end
-
-        function tAddViewScopedRemovesOnCleanup(testCase)
-            stack = statusMgr.util.StatusManager.make("MyGroup");
-            view = statusMgr.view.CommandWindow(stack);
-            testCase.addTeardown(@() delete(view))
-
-            cleanup = statusMgr.util.StatusManager.addViewScoped("MyGroup", view);
-            testCase.assertSize( ...
-                statusMgr.util.StatusManager.get("MyGroup", Type="Views"), [1 1])
-
-            clear cleanup
-
-            testCase.assertSize( ...
-                statusMgr.util.StatusManager.get("MyGroup", Type="Views"), [1 0])
-            testCase.verifyTrue(isvalid(view))
-        end
-
-        % --- singleton and Stack sharing ------------------------------------
-
-        function tGetReturnsSameStackAcrossCalls(testCase)
-            % The singleton returns the same Stack object on every call.
-            s1 = statusMgr.util.StatusManager.get();
-            s2 = statusMgr.util.StatusManager.get();
-            testCase.verifyEqual(s1, s2)
-        end
-
-        function tViewsShareGroupStack(testCase)
-            % Views created via make() are connected to the group's Stack.
-            stack = statusMgr.util.StatusManager.make(EnableCommandWindow=true);
-            smg = statusMgr.util.StatusManager.get(Type="StatusManagerGroup");
-            testCase.addTeardown(@() delete(smg.Views))
-
-            testCase.verifyEqual(smg.Views(1).Stack, stack)
-        end
-
-        function tStatusAddedToStackVisibleViaGet(testCase)
-            % A status pushed onto the retrieved Stack is reflected in the
-            % group's Stack — they are the same object.
-            stack = statusMgr.util.StatusManager.get();
-            stack.addStatus("Info", Message="hello");
-
-            smg = statusMgr.util.StatusManager.get(Type="StatusManagerGroup");
-            testCase.verifyEqual(smg.Stack.CurrentStatus.Message, "hello")
-        end
-
-        % --- snapshot / restore ---------------------------------------------
-
-        function tSnapshotCapturesExistingInstance(testCase)
-            % snapshot() taken with a live singleton records hasInstance=true
-            % and the current Groups dictionary.
-            statusMgr.util.StatusManager.make("X");
-
-            token = statusMgr.util.StatusManager.snapshot();
-
-            testCase.verifyTrue(token.hasInstance)
-            testCase.assertClass(token.instance, 'statusMgr.util.StatusManager')
-            testCase.verifyTrue(isKey(token.groups, "X"))
-        end
-
-        function tRestoreReinstatesPreviousGroupsDict(testCase)
-            % Modifying groups after a snapshot, then restoring, returns the
-            % singleton to the snapshotted state — exercises the "instance
-            % still valid" branch of restore().
-            statusMgr.util.StatusManager.make("Original");
-            token = statusMgr.util.StatusManager.snapshot();
-
-            statusMgr.util.StatusManager.make("AddedAfter");
-            testCase.assertClass( ...
-                statusMgr.util.StatusManager.get("AddedAfter"), 'statusMgr.Stack')
-
-            statusMgr.util.StatusManager.restore(token);
-
-            testCase.assertClass( ...
-                statusMgr.util.StatusManager.get("Original"), 'statusMgr.Stack')
-            testCase.verifyError( ...
-                @() statusMgr.util.StatusManager.get("AddedAfter"), ...
-                'statusMgr:StatusManager:unknownGroup')
-        end
-
-        function tRestoreFallsBackWhenInstanceInvalid(testCase)
-            % If the snapshotted instance has been deleted, restore() clears
-            % the persistent and a fresh singleton is created on next access.
-            statusMgr.util.StatusManager.make();
-            token = statusMgr.util.StatusManager.snapshot();
-
-            % Forcefully delete the snapshotted singleton.
-            delete(token.instance);
-            testCase.assertFalse(isvalid(token.instance))
-
-            statusMgr.util.StatusManager.restore(token);
-
-            % A fresh instance is created on next access.
-            stack = statusMgr.util.StatusManager.get();
-            testCase.assertClass(stack, 'statusMgr.Stack')
-        end
-
-        % --- addPopup -------------------------------------------------------
-
-        function tAddPopup(testCase)
-            % addPopup() attaches a Popup view to a named group.
-            fig = uifigure;
-            testCase.addTeardown(@() delete(fig))
-
-            statusMgr.util.StatusManager.make("MyGroup");
-            statusMgr.util.StatusManager.addPopup("MyGroup", Parent=fig);
-
-            views = statusMgr.util.StatusManager.get("MyGroup", Type="Views");
-            testCase.assertSize(views, [1 1])
-            testCase.assertClass(views(1), 'statusMgr.view.Popup')
-        end
-
-        function tAddPopupNoArgsUsesDefaultGroupAndParent(testCase)
-            % addPopup() with no arguments operates on the Default group
-            % and applies the empty Parent default.
-            statusMgr.util.StatusManager.addPopup();
-
-            views = statusMgr.util.StatusManager.get(Type="Views");
-            testCase.assertSize(views, [1 1])
-            testCase.assertClass(views(1), 'statusMgr.view.Popup')
-            testCase.addTeardown(@() delete(views(1)))
-        end
-
-        function tMakeWithPopupParent(testCase)
-            % make(PopupParent=fig) attaches a Popup to the group on
-            % first creation. Covers the PopupParent branch in make().
-            fig = uifigure;
-            testCase.addTeardown(@() delete(fig))
-
-            statusMgr.util.StatusManager.make("MyGroup", PopupParent=fig);
-
-            views = statusMgr.util.StatusManager.get("MyGroup", Type="Views");
-            testCase.assertSize(views, [1 1])
-            testCase.assertClass(views(1), 'statusMgr.view.Popup')
-        end
-
     end
-
 end

@@ -61,7 +61,7 @@ classdef tStatusViewInterface < matlab.unittest.TestCase
             testCase.addTeardown(@() delete([cw fl]))
 
             testCase.verifyError(@() expandWithGap(cw, fl), ...
-                "statusMgr:view:noDefault")
+                "statusMgr:output:noDefault")
 
             function expandWithGap(a, b)
                 arr = [a b];

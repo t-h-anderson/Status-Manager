@@ -1,77 +1,63 @@
 classdef StatusManager < handle
-    %STATUSMANAGER Singleton registry of named StatusManagerGroups.
+    %StatusManager - Manage stacks and named outputs
+    %   STACK = StatusManager.make(NAME) creates a group with a status stack.
+    %   Add named outputs with addPopup, addCommandWindow, addFileLog,
+    %   addFileWriter or addOutput. Names are unique within each group.
     %
-    % Each group holds a Stack and zero or more views, keyed by name.
-    % The "Default" group is created automatically on first access.
+    %   writeData accepts text for a named writer. closeOutput commits pending
+    %   data and unregisters the output. removeOutput closes owned outputs and
+    %   detaches borrowed observers. abortOutput discards pending data.
     %
-    % Creating and clearing groups:
-    %   smg = statusMgr.util.StatusManager.make()
-    %   smg = statusMgr.util.StatusManager.make("MyGroup", PopupParent=fig, ...
-    %             EnableCommandWindow=true, LogFolder="/logs")
-    %   statusMgr.util.StatusManager.clear()           % remove all groups
-    %   statusMgr.util.StatusManager.clear("MyGroup")  % remove one group
-    %
-    % Retrieving state (Type defaults to "Stack"):
-    %   stack = statusMgr.util.StatusManager.get()
-    %   stack = statusMgr.util.StatusManager.get("MyGroup")
-    %   smg   = statusMgr.util.StatusManager.get(Type="StatusManagerGroup")
-    %   views = statusMgr.util.StatusManager.get("MyGroup", Type="Views")
-    %
-    % Managing views:
-    %   statusMgr.util.StatusManager.addPopup("MyGroup", Parent=fig)
-    %   statusMgr.util.StatusManager.addCommandWindow("MyGroup")
-    %   statusMgr.util.StatusManager.addFileLog("MyGroup", LogFolder="/logs")
-    %   statusMgr.util.StatusManager.addView("MyGroup", existingView)
-    %   statusMgr.util.StatusManager.removeView("MyGroup", idx)
-    %
-    % Querying and removing views by class or instance:
-    %   views   = statusMgr.util.StatusManager.findViews("MyGroup", Class="statusMgr.view.Popup")
-    %   tf      = statusMgr.util.StatusManager.hasView("MyGroup", Class="statusMgr.view.Popup")
-    %   statusMgr.util.StatusManager.removeViews("MyGroup", Class="statusMgr.view.Popup", Delete=true)
-    %   statusMgr.util.StatusManager.removeViews("MyGroup", Instance=viewObj)
-    %
-    % Scoped registration (auto-removal via onCleanup):
-    %   cleanup = statusMgr.util.StatusManager.addViewScoped("MyGroup", view);
-    %   % ... when `cleanup` is cleared, the view is removed from the group.
-    %
-    % Ownership: a group owns the views it creates (make, addPopup,
-    % addCommandWindow, addFileLog) and views added with
-    % addViewScoped(..., Delete=true). Views passed to addView or
-    % addViewScoped stay the caller's. Removing or clearing disconnects
-    % views; only owned views are ever deleted. clear() never deletes a
-    % Stack; shutdown() deletes the registered groups' stacks.
-    %
-    % Routing diagnostics from code without a stack handle:
-    %   route = statusMgr.util.StatusManager.withStack(stack);
-    %   statusMgr.util.StatusManager.warning("lib:id", "Retrying %s", f)
-    %   statusMgr.util.StatusManager.reportError(exception)
-    %   stack = statusMgr.util.StatusManager.currentStack()
-    % Stack.run, runCancellable and invoke set the route for their call.
-    %
-    % Teardown and test isolation:
-    %   statusMgr.util.StatusManager.shutdown()
-    %   token = statusMgr.util.StatusManager.snapshot();   % hidden
-    %   statusMgr.util.StatusManager.restore(token)        % hidden
-
+    %   clear finishes groups while retaining stacks. shutdown also deletes
+    %   their stacks. Both attempt all outputs and report finalization errors.
+    %   isolate supplies a separate registry for tests without altering an app.
     properties (Access = private)
         Routes (1,:) cell = {}
         RouteIds (1,:) string = string.empty(1,0)
-        Groups (1,1) dictionary = configureDictionary("string", "statusMgr.util.StatusManagerGroup")
+        Groups (1,1) dictionary = configureDictionary("string","statusMgr.util.StatusManagerGroup")
+        Finalizing = false
     end
-
     methods (Access = private)
+        function obj = StatusManager()
+        end
         function releaseRoute(obj, id)
             if isvalid(obj)
-                idx = obj.RouteIds == id;
-                obj.Routes(idx) = [];
-                obj.RouteIds(idx) = [];
+                keep = obj.RouteIds ~= id;
+                obj.RouteIds = obj.RouteIds(keep);
+                obj.Routes = obj.Routes(keep);
             end
         end
-        function obj = StatusManager()
-            obj.Groups = configureDictionary("string", "statusMgr.util.StatusManagerGroup");
+        function assertActive(obj)
+            if obj.Finalizing
+                error("statusMgr:Output:Busy","The manager is finalizing its groups.");
+            end
+        end
+        function finishGroups(obj, names, deleteStacks)
+            obj.assertActive();
+            for name = reshape(names,1,[])
+                obj.Groups(name).checkIdle();
+            end
+            obj.Finalizing = true;
+            cleanup = onCleanup(@() obj.endFinalization());
+            failure = [];
+            for name = reshape(names,1,[])
+                group = obj.Groups(name);
+                stack = group.Stack;
+                try
+                    group.closeAll();
+                catch cause
+                    failure = statusMgr.util.StatusManager.combine(failure,cause);
+                end
+                obj.Groups = remove(obj.Groups,name);
+                delete(group);
+                if deleteStacks, delete(stack); end
+            end
+            if ~isempty(failure), rethrow(failure); end
+        end
+        function endFinalization(obj)
+            if isvalid(obj), obj.Finalizing = false; end
         end
     end
-
     methods
         function delete(obj)
             groups = values(obj.Groups);
@@ -80,111 +66,58 @@ classdef StatusManager < handle
             end
         end
     end
-
     methods (Static, Access = private)
-
-        function disconnectGroups(obj, retained)
-            arguments
-                obj
-                retained = statusMgr.util.StatusManagerGroup.empty(1,0)
-            end
-            if ~isempty(obj) && isvalid(obj)
-                groups = values(obj.Groups);
-                for k = 1:numel(groups)
-                    if isvalid(groups(k)) && ~any(groups(k) == retained)
-                        groups(k).disconnectViews();
-                    end
-                end
-            end
-        end
-
         function obj = instance(action)
-            %INSTANCE Manage the persistent singleton.
-            %   instance()        – get or create
-            %   instance("peek")  – return current without creating (may be empty)
-            %   instance(true)    – reset to a fresh instance
-            %   instance(sm)      – restore to a specific StatusManager object
-            %   instance([])      – clear the persistent (set to empty)
             persistent singleton
-
             if nargin == 0
                 if isempty(singleton) || ~isvalid(singleton)
                     singleton = statusMgr.util.StatusManager();
                 end
+            elseif isstring(action) && action == "peek"
                 obj = singleton;
                 return
-            end
-
-            if isstring(action) && action == "peek"
-                obj = singleton;  % may be empty; does not auto-create
-                return
-            end
-
-            if islogical(action) && action
-                singleton = statusMgr.util.StatusManager();
-            elseif isa(action, 'statusMgr.util.StatusManager')
+            else
                 singleton = action;
-            elseif isempty(action)
-                singleton = [];
             end
             obj = singleton;
         end
-
-    end
-
-    methods (Static, Hidden)
-
-        function token = snapshot()
-            %SNAPSHOT Capture the current singleton state for later restoration.
-            %
-            % Saves both the singleton handle and a copy of the Groups
-            % dictionary (value type) so that group additions or removals
-            % made during a test are fully undone by restore().
-            %
-            % Typical test setup:
-            %   token = statusMgr.util.StatusManager.snapshot();
-            %   testCase.addTeardown( ...
-            %       @() statusMgr.util.StatusManager.restore(token));
-            sm = statusMgr.util.StatusManager.instance("peek");
-            if isempty(sm) || ~isvalid(sm)
-                token = struct('hasInstance', false, 'instance', [], 'groups', []);
-            else
-                token = struct('hasInstance', true, 'instance', sm, 'groups', sm.Groups);
+        function group = mutableGroup(name)
+            obj = statusMgr.util.StatusManager.instance();
+            obj.assertActive();
+            group = statusMgr.util.StatusManager.get(name,Type="StatusManagerGroup");
+        end
+        function registerCreated(group, name, output)
+            try
+                group.addOutput(name,output,Owned=true);
+            catch cause
+                delete(output);
+                rethrow(cause);
             end
         end
-
-        function restore(token)
-            %RESTORE Restore the singleton to a previously snapshotted state.
-            %
-            % The snapshotted groups' views are reconnected to their
-            % stacks without replaying log entries. Groups created since
-            % the snapshot are dropped and their views disconnected.
+        function restoreIsolation(previous)
             current = statusMgr.util.StatusManager.instance("peek");
-            retained = statusMgr.util.StatusManagerGroup.empty(1,0);
-            if token.hasInstance && isvalid(token.instance)
-                retained = values(token.groups);
-            end
-            statusMgr.util.StatusManager.disconnectGroups(current, retained);
-            if ~token.hasInstance
-                statusMgr.util.StatusManager.instance([]);
-            elseif isvalid(token.instance)
-                statusMgr.util.StatusManager.instance(token.instance);
-                token.instance.Groups = token.groups;
-                groups = values(token.groups);
-                for k = 1:numel(groups)
-                    if isvalid(groups(k))
-                        groups(k).reconnectViews();
-                    end
-                end
-            else
-                statusMgr.util.StatusManager.instance([]);
+            cleanup = onCleanup(@() statusMgr.util.StatusManager.restoreInstance(previous));
+            if ~isempty(current) && isvalid(current) && ~isequal(current,previous)
+                statusMgr.util.StatusManager.shutdown();
             end
         end
-
+        function restoreInstance(previous)
+            if ~isempty(previous) && ~isvalid(previous), previous = []; end
+            statusMgr.util.StatusManager.instance(previous);
+        end
+        function failure = combine(failure, cause)
+            if isempty(failure), failure = cause; else, failure = addCause(failure,cause); end
+        end
     end
-
+    methods (Static, Hidden)
+        function cleanup = isolate()
+            %isolate - Use a fresh registry until cleanup is released
+            previous = statusMgr.util.StatusManager.instance("peek");
+            statusMgr.util.StatusManager.instance(statusMgr.util.StatusManager());
+            cleanup = onCleanup(@() statusMgr.util.StatusManager.restoreIsolation(previous));
+        end
+    end
     methods (Static)
-
         function cleanup = withStack(stack)
             %WITHSTACK Route synchronous library diagnostics to a stack.
             %
@@ -215,7 +148,12 @@ classdef StatusManager < handle
                     return
                 end
             end
-            stack = statusMgr.util.StatusManager.make("Default", EnableCommandWindow=true);
+            if ~isKey(obj.Groups,"Default")
+                stack = statusMgr.util.StatusManager.make("Default");
+                statusMgr.util.StatusManager.addCommandWindow("Default","Diagnostics");
+            else
+                stack = statusMgr.util.StatusManager.get("Default");
+            end
         end
 
         function checkpoint()
@@ -287,250 +225,235 @@ classdef StatusManager < handle
         end
 
         function shutdown()
-            %SHUTDOWN Dispose of every registered group without creating a replacement.
-            %
-            % Deletes owned views, disconnects the caller's views, and
-            % deletes the groups' stacks. Groups already removed by clear()
-            % are unaffected; whoever still holds them controls their
-            % lifetime. Safe to call more than once.
+            %shutdown - Finish registered outputs and delete their stacks
             obj = statusMgr.util.StatusManager.instance("peek");
-            statusMgr.util.StatusManager.instance([]);
-            if isempty(obj) || ~isvalid(obj)
-                return
-            end
+            if isempty(obj) || ~isvalid(obj), return; end
             groups = values(obj.Groups);
-            for k = 1:numel(groups)
-                group = groups(k);
-                if isvalid(group)
-                    stack = group.Stack;
-                    % Group disposal detaches borrowed views and deletes only
-                    % owned views before their stack is destroyed.
-                    delete(group);
-                    delete(stack);
-                end
+            for k = 1:numel(groups), groups(k).checkIdle(); end
+            failure = [];
+            try
+                obj.finishGroups(keys(obj.Groups),true);
+            catch cause
+                failure = cause;
             end
+            statusMgr.util.StatusManager.instance([]);
             delete(obj);
+            if ~isempty(failure), rethrow(failure); end
         end
-
-
-        function stack = make(name, nvp)
-            %MAKE Return or create a named stack with groups attached.
-            %
-            % If the group already exists it is returned unchanged.
-            % Construction arguments are only applied on first creation.
-            % LogFolder=string(nan) (default) suppresses FileLog creation.
+        function stack = make(name)
+            %make - Return or create a group containing a stack
             arguments
-                name                        (1,1) string  = "Default"
-                nvp.PopupParent                           = []
-                nvp.EnableCommandWindow     (1,1) logical = false
-                nvp.LogFolder               (1,1) string  = string(nan)
+                name (1,1) string = "Default"
             end
-
             obj = statusMgr.util.StatusManager.instance();
-
-            if isKey(obj.Groups, name)
-                smg = obj.Groups(name);
-                stack = smg.Stack;
-                return
+            obj.assertActive();
+            if ~isKey(obj.Groups,name)
+                obj.Groups(name) = statusMgr.util.StatusManagerGroup();
             end
-
-            smg = statusMgr.util.StatusManagerGroup();
-
-            if ~isempty(nvp.PopupParent)
-                smg.addView(statusMgr.view.Popup(nvp.PopupParent, smg.Stack), Owned=true);
-            end
-            if nvp.EnableCommandWindow
-                smg.addView(statusMgr.view.CommandWindow(smg.Stack), Owned=true);
-            end
-            if ~ismissing(nvp.LogFolder)
-                smg.addView(statusMgr.view.FileLog(smg.Stack, LogFolder=nvp.LogFolder), Owned=true);
-            end
-
-            obj.Groups(name) = smg;
-
-            stack = smg.Stack;
+            group = obj.Groups(name);
+            stack = group.Stack;
         end
-
-        function result = get(name, nvp)
-            %GET Retrieve state from a named StatusManagerGroup.
-            %
-            % Returns the Stack by default. Use Type= to return the group
-            % or its views. The "Default" group is created automatically if
-            % it does not exist; all other names error if not found.
+        function result = get(name, options)
+            %get - Retrieve a group's stack or group handle
             arguments
-                name     (1,1) string = "Default"
-                nvp.Type (1,1) string ...
-                    {mustBeMember(nvp.Type, ["Stack", "StatusManagerGroup", "Views"])} ...
-                    = "Stack"
+                name (1,1) string = "Default"
+                options.Type (1,1) string {mustBeMember(options.Type,["Stack","StatusManagerGroup"])} = "Stack"
             end
-
             obj = statusMgr.util.StatusManager.instance();
-
-            if name == "Default" && ~isKey(obj.Groups, name)
-                statusMgr.util.StatusManager.make("Default");
-            elseif ~isKey(obj.Groups, name)
-                error("statusMgr:StatusManager:unknownGroup", ...
-                    "No status manager named '%s'. Call StatusManager.make(" + name + ") first.", name);
+            if ~isKey(obj.Groups,name)
+                if name ~= "Default"
+                    error("statusMgr:StatusManager:unknownGroup","No group named '%s' exists. Call make first.",name);
+                end
+                statusMgr.util.StatusManager.make(name);
             end
-
-            smg = obj.Groups(name);
-
-            switch nvp.Type
-                case "Stack"
-                    result = smg.Stack;
-                case "StatusManagerGroup"
-                    result = smg;
-                case "Views"
-                    result = smg.Views;
-            end
+            group = obj.Groups(name);
+            if options.Type == "Stack", result = group.Stack; else, result = group; end
         end
-
         function clear(name)
-            %CLEAR Remove a group by name, or all groups if no name is given.
-            %
-            % The group's Stack is left untouched — callers may still hold
-            % the handle returned by make(). All views are disconnected
-            % immediately, closing any dialogs, progress bars or timers.
-            % Owned views are deleted once the group is released, i.e. when
-            % nothing else (a snapshot token, an addViewScoped cleanup, a
-            % retained group handle) still refers to it; the caller's views
-            % stay reusable. restore() reconnects a snapshotted group's
-            % views. Use shutdown() to delete stacks too.
+            %clear - Finish outputs and unregister groups while retaining stacks
             arguments
-                name (1,1) string = string(nan)
+                name (1,1) string = string(missing)
             end
-
             obj = statusMgr.util.StatusManager.instance();
             if ismissing(name)
-                statusMgr.util.StatusManager.disconnectGroups(obj);
-                statusMgr.util.StatusManager.instance(true);
-            elseif isKey(obj.Groups, name)
-                group = obj.Groups(name);
-                group.disconnectViews();
-                obj.Groups = remove(obj.Groups, name);
+                names = keys(obj.Groups);
+            elseif isKey(obj.Groups,name)
+                names = name;
             else
-                error("statusMgr:StatusManager:unknownGroup", ...
-                    "No status manager named '%s'.", name);
+                error("statusMgr:StatusManager:unknownGroup","No group named '%s' exists.",name);
             end
+            obj.finishGroups(names,false);
         end
-
-        function addPopup(name, nvp)
-            %ADDPOPUP Add a Popup view to a named status manager group.
-            arguments
-                name       (1,1) string = "Default"
-                nvp.Parent               = []
-            end
-            smg = statusMgr.util.StatusManager.get(name, Type="StatusManagerGroup");
-            smg.addView(statusMgr.view.Popup(nvp.Parent, smg.Stack), Owned=true);
-        end
-
-        function addCommandWindow(name)
-            %ADDCOMMANDWINDOW Add a CommandWindow view to a named group.
-            arguments
-                name (1,1) string = "Default"
-            end
-            smg = statusMgr.util.StatusManager.get(name, Type="StatusManagerGroup");
-            smg.addView(statusMgr.view.CommandWindow(smg.Stack), Owned=true);
-        end
-
-        function addFileLog(name, nvp)
-            %ADDFILELOG Add a FileLog view to a named group.
-            arguments
-                name          (1,1) string                = "Default"
-                nvp.LogFolder (1,1) string {mustBeFolder} = pwd
-            end
-            smg = statusMgr.util.StatusManager.get(name, Type="StatusManagerGroup");
-            smg.addView(statusMgr.view.FileLog(smg.Stack, LogFolder=nvp.LogFolder), Owned=true);
-        end
-
-        function addView(name, view)
-            %ADDVIEW Add an existing view object to a named group.
-            %
-            % The view's Stack is updated to match the group's Stack. The
-            % view stays the caller's: the group disconnects it on removal
-            % but never deletes it.
+        function addOutput(name, outputName, output, options)
+            %addOutput - Register a caller-owned or explicitly owned output
             arguments
                 name (1,1) string
-                view (1,1) statusMgr.internal.view.StatusViewInterface
+                outputName {mustBeTextScalar,mustBeNonmissing}
+                output (1,1) statusMgr.output.Output
+                options.Owned (1,1) logical = false
             end
-            smg = statusMgr.util.StatusManager.get(name, Type="StatusManagerGroup");
-            smg.addView(view);
+            group = statusMgr.util.StatusManager.mutableGroup(name);
+            group.addOutput(outputName,output,Owned=options.Owned);
         end
-
-        function removeView(name, idx)
-            %REMOVEVIEW Remove the view at position idx from a named group.
-            %
-            % A view the group created is deleted; a view added with
-            % addView is disconnected and can be reused.
+        function output = getOutput(name, outputName)
+            %getOutput - Retrieve a registered output by name
+            group = statusMgr.util.StatusManager.get(name,Type="StatusManagerGroup");
+            output = group.getOutput(outputName);
+        end
+        function outputs = findOutputs(name, options)
+            %findOutputs - Find registered outputs by class or instance
             arguments
                 name (1,1) string
-                idx  (1,1) double {mustBeInteger, mustBePositive}
+                options.Class (1,1) string = ""
+                options.Instance (1,:) statusMgr.output.Output {mustBeScalarOrEmpty} = statusMgr.output.Output.empty(1,0)
             end
-            smg = statusMgr.util.StatusManager.get(name, Type="StatusManagerGroup");
-            smg.removeView(idx);
+            group = statusMgr.util.StatusManager.get(name,Type="StatusManagerGroup");
+            outputs = group.findOutputs(Class=options.Class,Instance=options.Instance);
         end
-
-        function views = findViews(name, nvp)
-            %FINDVIEWS Return views in a named group matching Class/Instance.
-            %   findViews("MyGroup", Class="statusMgr.view.Popup")
-            %   findViews("MyGroup", Instance=viewObj)
-            arguments
-                name (1,1) string = "Default"
-                nvp.Class (1,1) string = ""
-                nvp.Instance statusMgr.internal.view.StatusViewInterface ...
-                    {mustBeScalarOrEmpty} = ...
-                    statusMgr.internal.view.StatusViewInterface.empty(1,0)
-            end
-            smg = statusMgr.util.StatusManager.get(name, Type="StatusManagerGroup");
-            views = smg.findViews(Class=nvp.Class, Instance=nvp.Instance);
+        function tf = hasOutput(name, outputName)
+            %hasOutput - Check whether an output name is registered
+            group = statusMgr.util.StatusManager.get(name,Type="StatusManagerGroup");
+            tf = group.hasOutput(outputName);
         end
-
-        function tf = hasView(name, nvp)
-            %HASVIEW True if a named group has a view matching Class/Instance.
-            arguments
-                name (1,1) string = "Default"
-                nvp.Class (1,1) string = ""
-                nvp.Instance statusMgr.internal.view.StatusViewInterface ...
-                    {mustBeScalarOrEmpty} = ...
-                    statusMgr.internal.view.StatusViewInterface.empty(1,0)
-            end
-            smg = statusMgr.util.StatusManager.get(name, Type="StatusManagerGroup");
-            tf = smg.hasView(Class=nvp.Class, Instance=nvp.Instance);
+        function removeOutput(name, outputName)
+            %removeOutput - Finish an owned output or detach a borrowed observer
+            group = statusMgr.util.StatusManager.mutableGroup(name);
+            group.removeOutput(outputName);
         end
-
-        function removed = removeViews(name, nvp)
-            %REMOVEVIEWS Remove views matching Class/Instance from a group.
-            %   removeViews("MyGroup", Class="statusMgr.view.Popup", Delete=true)
-            %   removeViews("MyGroup", Instance=viewObj)
-            % Removed views are disconnected and returned. Delete=true also
-            % deletes them, whoever owns them.
-            arguments
-                name (1,1) string = "Default"
-                nvp.Class (1,1) string = ""
-                nvp.Instance statusMgr.internal.view.StatusViewInterface ...
-                    {mustBeScalarOrEmpty} = ...
-                    statusMgr.internal.view.StatusViewInterface.empty(1,0)
-                nvp.Delete (1,1) logical = false
-            end
-            smg = statusMgr.util.StatusManager.get(name, Type="StatusManagerGroup");
-            removed = smg.removeViews(Class=nvp.Class, Instance=nvp.Instance, Delete=nvp.Delete);
+        function value = closeOutput(name, outputName)
+            %closeOutput - Explicitly close and unregister any output
+            group = statusMgr.util.StatusManager.mutableGroup(name);
+            value = group.closeOutput(outputName);
         end
-
-        function cleanup = addViewScoped(name, view, nvp)
-            %ADDVIEWSCOPED Add a view to a group; return a removal onCleanup.
-            %   cleanup = addViewScoped("MyGroup", view);
-            %   cleanup = addViewScoped("MyGroup", view, Delete=true);
-            % Delete=true hands the view to the group, which deletes it on
-            % scope exit or when the group is released.
+        function abortOutput(name, outputName)
+            %abortOutput - Discard pending data and unregister an output
+            group = statusMgr.util.StatusManager.mutableGroup(name);
+            group.abortOutput(outputName);
+        end
+        function cleanup = addOutputScoped(name, outputName, output, options)
+            %addOutputScoped - Register an output for the lifetime of a cleanup
             arguments
                 name (1,1) string
-                view (1,1) statusMgr.internal.view.StatusViewInterface
-                nvp.Delete (1,1) logical = false
+                outputName {mustBeTextScalar,mustBeNonmissing}
+                output (1,1) statusMgr.output.Output
+                options.Owned (1,1) logical = false
             end
-            smg = statusMgr.util.StatusManager.get(name, Type="StatusManagerGroup");
-            cleanup = smg.addViewScoped(view, Delete=nvp.Delete);
+            group = statusMgr.util.StatusManager.mutableGroup(name);
+            cleanup = group.addOutputScoped(outputName,output,Owned=options.Owned);
         end
-
+        function addCommandWindow(name, outputName, options)
+            %addCommandWindow - Create and own a named terminal observer
+            arguments
+                name (1,1) string
+                outputName {mustBeTextScalar,mustBeNonmissing}
+                options.ShowInfo (1,1) logical
+                options.ShowWarnings (1,1) logical
+                options.ShowErrors (1,1) logical
+                options.ShowRunning (1,1) logical
+                options.ShowSuccess (1,1) logical
+                options.ShowIdle (1,1) logical
+                options.HandleInputRequests (1,1) logical
+                options.ShowRepeatedAsDots (1,1) logical
+                options.IncludeIdentifiers (1,:) string
+                options.ExcludeIdentifiers (1,:) string
+            end
+            group = statusMgr.util.StatusManager.mutableGroup(name);
+            group.assertNewOutputName(outputName);
+            args = namedargs2cell(options);
+            output = statusMgr.view.CommandWindow(group.Stack,args{:});
+            statusMgr.util.StatusManager.registerCreated(group,outputName,output);
+        end
+        function addPopup(name, outputName, options)
+            %addPopup - Create and own a named popup observer
+            arguments
+                name (1,1) string
+                outputName {mustBeTextScalar,mustBeNonmissing}
+                options.Parent = []
+                options.ShowInfo (1,1) logical
+                options.ShowWarnings (1,1) logical
+                options.ShowErrors (1,1) logical
+                options.ShowRunning (1,1) logical
+                options.ShowSuccess (1,1) logical
+                options.ShowIdle (1,1) logical
+                options.HandleInputRequests (1,1) logical
+                options.IncludeIdentifiers (1,:) string
+                options.ExcludeIdentifiers (1,:) string
+            end
+            group = statusMgr.util.StatusManager.mutableGroup(name);
+            group.assertNewOutputName(outputName);
+            parent = options.Parent;
+            args = namedargs2cell(rmfield(options,"Parent"));
+            output = statusMgr.view.Popup(parent,group.Stack,args{:});
+            statusMgr.util.StatusManager.registerCreated(group,outputName,output);
+        end
+        function addFileLog(name, outputName, options)
+            %addFileLog - Create and own a named status log
+            arguments
+                name (1,1) string
+                outputName {mustBeTextScalar,mustBeNonmissing}
+                options.LogFolder (1,1) string {mustBeFolder} = pwd
+                options.LogFilename (1,1) string
+                options.Format (1,1) string {mustBeMember(options.Format,["text","json-lines"])}
+                options.MaxBytes (1,1) double {mustBePositive}
+                options.IncludeTimestamp (1,1) logical
+                options.IncludeUser (1,1) logical
+                options.IncludeIdentifier (1,1) logical
+                options.IncludeValue (1,1) logical
+                options.ShowInfo (1,1) logical
+                options.ShowWarnings (1,1) logical
+                options.ShowErrors (1,1) logical
+                options.ShowRunning (1,1) logical
+                options.ShowSuccess (1,1) logical
+                options.ShowIdle (1,1) logical
+                options.HandleInputRequests (1,1) logical
+                options.IncludeIdentifiers (1,:) string
+                options.ExcludeIdentifiers (1,:) string
+            end
+            group = statusMgr.util.StatusManager.mutableGroup(name);
+            group.assertNewOutputName(outputName);
+            args = namedargs2cell(options);
+            output = statusMgr.view.FileLog(group.Stack,args{:});
+            statusMgr.util.StatusManager.registerCreated(group,outputName,output);
+        end
+        function addFileWriter(name, outputName, options)
+            %addFileWriter - Create and own a named buffered UTF-8 writer
+            arguments
+                name (1,1) string
+                outputName {mustBeTextScalar,mustBeNonmissing}
+                options.Filename {mustBeTextScalar,mustBeNonmissing}
+                options.BufferLimit (1,1) double {mustBeInteger,mustBePositive,mustBeFinite} = 256*1024
+                options.FlushInterval (1,1) double {mustBePositive,mustBeFinite} = 1
+                options.Mode (1,1) string {mustBeMember(options.Mode,["w","a"])} = "w"
+                options.Identifier (1,1) string = "output:write"
+            end
+            group = statusMgr.util.StatusManager.mutableGroup(name);
+            group.addFileWriter(outputName,Filename=options.Filename,BufferLimit=options.BufferLimit, ...
+                FlushInterval=options.FlushInterval,Mode=options.Mode,Identifier=options.Identifier);
+        end
+        function count = writeData(name, outputName, text)
+            %writeData - Accept a scalar text record for a named writer
+            arguments
+                name (1,1) string
+                outputName {mustBeTextScalar,mustBeNonmissing}
+                text {mustBeTextScalar,mustBeNonmissing}
+            end
+            group = statusMgr.util.StatusManager.mutableGroup(name);
+            count = group.writeData(outputName,text);
+        end
+        function flushOutput(name, outputName)
+            %flushOutput - Flush a named text writer
+            group = statusMgr.util.StatusManager.mutableGroup(name);
+            group.flushOutput(outputName);
+        end
+        function checkpointOutput(name, outputName)
+            %checkpointOutput - Check a named writer's flush interval
+            group = statusMgr.util.StatusManager.mutableGroup(name);
+            group.checkpointOutput(outputName);
+        end
+        function value = outputStatistics(name, outputName)
+            %outputStatistics - Read a named text writer's counters
+            group = statusMgr.util.StatusManager.get(name,Type="StatusManagerGroup");
+            value = group.outputStatistics(outputName);
+        end
     end
-
 end

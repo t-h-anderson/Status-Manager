@@ -767,16 +767,7 @@ classdef Stack < statusMgr.internal.StackInterface
             obj.CancellationStatuses(end+1) = status;
             obj.CancellationIds(end+1) = id;
             route = statusMgr.util.StatusManager.withStack(obj);
-            cleanup = onCleanup(@release);
-
-            function release()
-                if isvalid(obj)
-                    keep = obj.CancellationIds ~= id;
-                    obj.CancellationIds = obj.CancellationIds(keep);
-                    obj.CancellationStatuses = obj.CancellationStatuses(keep);
-                end
-                delete(route);
-            end
+            cleanup = onCleanup(@() statusMgr.Stack.releaseCancellation(obj,id,route));
         end
 
         function checkpoint(obj)
@@ -1413,6 +1404,15 @@ classdef Stack < statusMgr.internal.StackInterface
         function label = functionLabel(fcnHandle)
             label = eraseBetween(func2str(fcnHandle), textBoundary, ")", ...
                 "Boundaries", "inclusive");
+        end
+
+        function releaseCancellation(stack, id, route)
+            if isvalid(stack)
+                keep = stack.CancellationIds ~= id;
+                stack.CancellationStatuses = stack.CancellationStatuses(keep);
+                stack.CancellationIds = stack.CancellationIds(keep);
+            end
+            delete(route);
         end
 
         function removeUnlessComplete(stack, status)

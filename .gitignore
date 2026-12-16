@@ -1,5 +1,8 @@
 *.asv
 
+# MATLAB build cache
+/.buildtool/
+
 # CI test artifacts
 test-results/
 

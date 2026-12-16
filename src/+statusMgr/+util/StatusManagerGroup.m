@@ -1,224 +1,325 @@
 classdef StatusManagerGroup < handle
-    %STATUSMANAGERGROUP A single Stack with a heterogeneous array of views.
-    %
-    % Managed by statusMgr.util.StatusManager; not intended for direct use.
-    %
-    % All views in the group are connected to the same Stack. Adding a view
-    % (including an existing one) re-connects it to this group's Stack.
-    %
-    % Ownership: views added with Owned=true (as StatusManager does for
-    % views it creates) are deleted when removed or when the group is
-    % deleted. Other views are only disconnected (setStack([])) and can be
-    % reused. Deleting the group never deletes its Stack.
-
-    properties (SetAccess = protected)
+    %STATUSMANAGERGROUP Own one stack and a registry of named outputs.
+    % Normal removal closes owned outputs and detaches borrowed observers.
+    % Clear closes writers before observers. The group's stack is retained.
+    properties (SetAccess = private)
         Stack
-        Views (1,:) statusMgr.internal.view.StatusViewInterface = ...
-            statusMgr.internal.view.StatusViewInterface.empty(1,0)
     end
-
     properties (Access = private)
-        % Parallel to Views: true for views the group created or was
-        % handed ownership of. Only owned views are deleted with the group.
-        IsOwned (1,:) logical = false(1,0)
+        Outputs (1,1) dictionary = configureDictionary("string","cell")
+        Finalizing = false
     end
-
     methods
-        function delete(obj)
-            % Release owned views only. The Stack is left untouched:
-            % callers may still hold the handle returned by make(). Use
-            % StatusManager.shutdown() to destroy stacks explicitly.
-            obj.disconnectViews();
-            owned = obj.Views(obj.IsOwned);
-            delete(owned(isvalid(owned)));
-        end
-
-
-        function disconnectViews(obj)
-            %DISCONNECTVIEWS Detach views still bound to this group's Stack.
-            % Keeps the handles so reconnectViews (used by restore) can
-            % rebind them, but stops their listeners and active displays.
-            % Views since rebound to another stack are left alone.
-            for view = obj.Views
-                if isvalid(view) && isequal(view.Stack, obj.Stack)
-                    view.setStack(statusMgr.Stack.empty(1,0));
-                end
-            end
-        end
-
-        function reconnectViews(obj)
-            %RECONNECTVIEWS Rebind disconnected views to this group's Stack.
-            for view = obj.Views
-                if isvalid(view) && isempty(view.Stack)
-                    view.setStack(obj.Stack);
-                end
-            end
-        end
-
         function obj = StatusManagerGroup()
             obj.Stack = statusMgr.Stack();
         end
-
-        function addView(obj, view, nvp)
-            %ADDVIEW Connect view to this group's Stack and register it.
-            %   group.addView(view)              % caller keeps ownership
-            %   group.addView(view, Owned=true)  % deleted with the group
-            arguments
-                obj  (1,1)
-                view (1,1) statusMgr.internal.view.StatusViewInterface
-                nvp.Owned (1,1) logical = false
-            end
-            view.setStack(obj.Stack);
-            obj.Views = [obj.Views, view];
-            obj.IsOwned = [obj.IsOwned, nvp.Owned];
-        end
-
-        function removeView(obj, idx)
-            %REMOVEVIEW Remove the view at position idx.
-            % Views the group owns are deleted; borrowed views are only
-            % detached from the group, so the caller can reuse them.
+        function addOutput(obj, name, output, options)
+            %ADDOUTPUT Register a unique name and bind an output to this group.
             arguments
                 obj (1,1)
-                idx (1,1) double {mustBeInteger, mustBePositive}
+                name {mustBeTextScalar,mustBeNonmissing}
+                output (1,1) statusMgr.output.Output
+                options.Owned (1,1) logical = false
             end
-            if idx > numel(obj.Views)
-                error("statusMgr:StatusManagerGroup:indexOutOfRange", ...
-                    "View index %d exceeds number of views (%d).", ...
-                    idx, numel(obj.Views));
-            end
-            view = obj.Views(idx);
-            owned = obj.IsOwned(idx);
-            obj.Views(idx) = [];
-            obj.IsOwned(idx) = [];
-            if isvalid(view) && isequal(view.Stack, obj.Stack)
-                view.setStack(statusMgr.Stack.empty(1,0));
-            end
-            if owned
-                delete(view);
+            name = string(name);
+            obj.checkNewName(name);
+            if output.isBusy(), error("statusMgr:Output:Busy","The output is busy."); end
+            output.registerOwner(obj);
+            try
+                if isa(output,"statusMgr.internal.view.StatusViewInterface")
+                    output.setStack(obj.Stack);
+                elseif isa(output,"statusMgr.output.FileWriter")
+                    output.setContext(statusMgr.internal.WriteContext(obj.Stack,name,"output:write"));
+                end
+                obj.Outputs{name} = struct(Output=output,Owned=options.Owned);
+            catch cause
+                output.releaseOwner(obj);
+                rethrow(cause);
             end
         end
-
-        function views = findViews(obj, nvp)
-            %FINDVIEWS Return views matching a class name and/or instance.
-            %   group.findViews(Class="statusMgr.view.Popup")
-            %   group.findViews(Instance=viewObj)
-            %   group.findViews()  % every view in the group
-            % Class matching uses isa, so subclasses match too. When both
-            % Class and Instance are given a view must satisfy both.
+        function addFileWriter(obj, name, options)
+            %ADDFILEWRITER Create, open and own a named UTF-8 writer.
             arguments
                 obj (1,1)
-                nvp.Class (1,1) string = ""
-                nvp.Instance statusMgr.internal.view.StatusViewInterface ...
-                    {mustBeScalarOrEmpty} = ...
-                    statusMgr.internal.view.StatusViewInterface.empty(1,0)
+                name {mustBeTextScalar,mustBeNonmissing}
+                options.Filename {mustBeTextScalar,mustBeNonmissing}
+                options.BufferLimit (1,1) double {mustBeInteger,mustBePositive,mustBeFinite} = 256*1024
+                options.FlushInterval (1,1) double {mustBePositive,mustBeFinite} = 1
+                options.Mode (1,1) string {mustBeMember(options.Mode,["w","a"])} = "w"
+                options.Identifier (1,1) string = "output:write"
             end
-            views = obj.Views(obj.matchMask(nvp.Class, nvp.Instance));
+            name = string(name);
+            obj.checkNewName(name);
+            output = statusMgr.output.FileWriter(options.Filename, ...
+                BufferLimit=options.BufferLimit,FlushInterval=options.FlushInterval);
+            try
+                output.open(options.Mode);
+                obj.addOutput(name,output,Owned=true);
+                output.setContext(statusMgr.internal.WriteContext(obj.Stack,name,options.Identifier));
+            catch cause
+                delete(output);
+                obj.reportFailure(cause);
+                rethrow(cause);
+            end
         end
-
-        function tf = hasView(obj, nvp)
-            %HASVIEW True if any view matches the class name and/or instance.
+        function output = getOutput(obj, name)
+            %GETOUTPUT Return the output registered under a name.
             arguments
                 obj (1,1)
-                nvp.Class (1,1) string = ""
-                nvp.Instance statusMgr.internal.view.StatusViewInterface ...
-                    {mustBeScalarOrEmpty} = ...
-                    statusMgr.internal.view.StatusViewInterface.empty(1,0)
+                name {mustBeTextScalar,mustBeNonmissing}
             end
-            tf = any(obj.matchMask(nvp.Class, nvp.Instance));
+            name = string(name);
+            if ~isKey(obj.Outputs,name)
+                error("statusMgr:StatusManagerGroup:UnknownOutput","No output named '%s' exists.",name);
+            end
+            entry = obj.Outputs{name};
+            output = entry.Output;
+            if ~isvalid(output)
+                error("statusMgr:StatusManagerGroup:InvalidOutput","Output '%s' was deleted outside its group.",name);
+            end
         end
-
-        function removed = removeViews(obj, nvp)
-            %REMOVEVIEWS Remove views matching a class name and/or instance.
-            %   group.removeViews(Class="statusMgr.view.Popup")
-            %   group.removeViews(Instance=viewObj)
-            %   group.removeViews(Class="...", Delete=true)  % also delete
-            % At least one of Class/Instance must be supplied, to guard
-            % against accidentally clearing every view. Delete=true deletes
-            % the removed view objects (ownership is explicit). Returns the
-            % removed views.
+        function names = outputNames(obj)
+            %OUTPUTNAMES Return registered names in insertion order.
+            names = reshape(keys(obj.Outputs),1,[]);
+        end
+        function outputs = findOutputs(obj, options)
+            %FINDOUTPUTS Find outputs by class and/or instance.
             arguments
                 obj (1,1)
-                nvp.Class (1,1) string = ""
-                nvp.Instance statusMgr.internal.view.StatusViewInterface ...
-                    {mustBeScalarOrEmpty} = ...
-                    statusMgr.internal.view.StatusViewInterface.empty(1,0)
-                nvp.Delete (1,1) logical = false
+                options.Class (1,1) string = ""
+                options.Instance (1,:) statusMgr.output.Output {mustBeScalarOrEmpty} = statusMgr.output.Output.empty(1,0)
             end
-            if nvp.Class == "" && isempty(nvp.Instance)
-                error("statusMgr:StatusManagerGroup:noMatchCriteria", ...
-                    "removeViews requires a Class and/or Instance to match; " + ...
-                    "refusing to remove every view.");
-            end
-            mask = obj.matchMask(nvp.Class, nvp.Instance);
-            % Logical-mask deletion removes matches in one shot, avoiding
-            % the index-shifting that reverse-order looping guards against.
-            removed = obj.Views(mask);
-            obj.Views(mask) = [];
-            obj.IsOwned(mask) = [];
-            for view = removed
-                if isvalid(view) && isequal(view.Stack, obj.Stack)
-                    view.setStack(statusMgr.Stack.empty(1,0));
+            outputs = statusMgr.output.Output.empty(1,0);
+            entries = values(obj.Outputs);
+            for k = 1:numel(entries)
+                output = entries{k}.Output;
+                if isvalid(output) && (options.Class == "" || isa(output,options.Class)) ...
+                        && (isempty(options.Instance) || output == options.Instance)
+                    outputs(end+1) = output; %#ok<AGROW>
                 end
             end
-            if nvp.Delete
-                delete(removed);
-            end
         end
-
-        function cleanup = addViewScoped(obj, view, nvp)
-            %ADDVIEWSCOPED Add a view and return an onCleanup that removes it.
-            %   cleanup = group.addViewScoped(view);
-            %   cleanup = group.addViewScoped(view, Delete=true);
-            % The view is connected to this group's Stack (like addView).
-            % When the returned onCleanup is destroyed (cleared or goes out
-            % of scope) only that view instance is removed from the group;
-            % Delete=true also deletes the view object itself.
+        function tf = hasOutput(obj, name)
+            %HASOUTPUT Whether a name is registered in this group.
             arguments
                 obj (1,1)
-                view (1,1) statusMgr.internal.view.StatusViewInterface
-                nvp.Delete (1,1) logical = false
+                name {mustBeTextScalar,mustBeNonmissing}
             end
-            obj.addView(view, Owned=nvp.Delete);
-            doDelete = nvp.Delete;
-            cleanup = onCleanup(@() ...
-                statusMgr.util.StatusManagerGroup.scopedRemove(obj, view, doDelete));
+            tf = isKey(obj.Outputs,string(name));
         end
-
+        function count = writeData(obj, name, text)
+            %WRITEDATA Accept one explicit text record.
+            arguments
+                obj (1,1)
+                name {mustBeTextScalar,mustBeNonmissing}
+                text {mustBeTextScalar,mustBeNonmissing}
+            end
+            writer = obj.getWriter(name);
+            try
+                count = writer.writeText(text);
+            catch cause
+                obj.reportFailure(cause);
+                rethrow(cause);
+            end
+        end
+        function flushOutput(obj, name)
+            %FLUSHOUTPUT Flush a text writer immediately.
+            writer = obj.getWriter(name);
+            try
+                writer.flush();
+            catch cause
+                obj.reportFailure(cause);
+                rethrow(cause);
+            end
+        end
+        function checkpointOutput(obj, name)
+            %CHECKPOINTOUTPUT Check a text writer's flush interval.
+            writer = obj.getWriter(name);
+            try
+                writer.checkpoint();
+            catch cause
+                obj.reportFailure(cause);
+                rethrow(cause);
+            end
+        end
+        function value = outputStatistics(obj, name)
+            %OUTPUTSTATISTICS Return a text writer's counters, including during close.
+            writer = obj.getOutput(name);
+            if ~isa(writer,"statusMgr.output.TextWriter")
+                error("statusMgr:Output:NotTextWriter","This output does not accept text records.");
+            end
+            value = writer.statistics();
+        end
+        function removeOutput(obj, name)
+            %REMOVEOUTPUT Close an owned output or detach a borrowed one.
+            obj.finalizeOutput(string(name),"remove");
+        end
+        function value = closeOutput(obj, name)
+            %CLOSEOUTPUT Explicitly close and unregister an output, including borrowed outputs.
+            value = obj.finalizeOutput(string(name),"close");
+        end
+        function abortOutput(obj, name)
+            %ABORTOUTPUT Discard pending data and unregister an output.
+            obj.finalizeOutput(string(name),"abort");
+        end
+        function cleanup = addOutputScoped(obj, name, output, options)
+            %ADDOUTPUTSCOPED Register an output until the returned cleanup is released.
+            arguments
+                obj (1,1)
+                name {mustBeTextScalar,mustBeNonmissing}
+                output (1,1) statusMgr.output.Output
+                options.Owned (1,1) logical = false
+            end
+            name = string(name);
+            obj.addOutput(name,output,Owned=options.Owned);
+            cleanup = onCleanup(@() statusMgr.util.StatusManagerGroup.scopedRemove(obj,name,output));
+        end
+        function closeAll(obj)
+            %CLOSEALL Finish every owned output, retaining the stack.
+            obj.finalizeAll("remove");
+        end
+        function abortAll(obj)
+            %ABORTALL Release owned outputs without committing pending data.
+            obj.finalizeAll("discard");
+        end
+        function delete(obj)
+            try
+                obj.abortAll();
+            catch
+                % Destruction is best effort; explicit closeAll reports failures.
+            end
+        end
     end
-
+    methods (Hidden)
+        function assertNewOutputName(obj, name)
+            obj.checkNewName(string(name));
+        end
+        function checkIdle(obj)
+            obj.assertActive();
+            entries = values(obj.Outputs);
+            for k = 1:numel(entries)
+                output = entries{k}.Output;
+                if isvalid(output) && output.isBusy()
+                    error("statusMgr:Output:Busy","The group contains a busy output.");
+                end
+            end
+        end
+    end
     methods (Access = private)
-
-        function mask = matchMask(obj, className, instance)
-            % Row logical mask over obj.Views. A view matches when it
-            % satisfies every supplied criterion (AND). No criteria => all.
-            n = numel(obj.Views);
-            mask = true(1, n);
-            for i = 1:n
-                v = obj.Views(i);
-                if className ~= "" && ~isa(v, className)
-                    mask(i) = false;
-                elseif ~isempty(instance) && v ~= instance
-                    mask(i) = false;
+        function assertActive(obj)
+            if obj.Finalizing
+                error("statusMgr:Output:Busy","The group is finalizing its outputs.");
+            end
+        end
+        function checkNewName(obj, name)
+            obj.assertActive();
+            if strlength(name) == 0
+                error("statusMgr:StatusManagerGroup:EmptyOutputName","An output name cannot be empty.");
+            end
+            if isKey(obj.Outputs,name)
+                error("statusMgr:StatusManagerGroup:DuplicateOutput","Output '%s' already exists.",name);
+            end
+        end
+        function writer = getWriter(obj, name)
+            obj.assertActive();
+            writer = obj.getOutput(name);
+            if ~isa(writer,"statusMgr.output.TextWriter")
+                error("statusMgr:Output:NotTextWriter","This output does not accept text records.");
+            end
+            if writer.isBusy(), error("statusMgr:Output:Busy","The output is busy."); end
+        end
+        function value = finalizeOutput(obj, name, action)
+            obj.assertActive();
+            output = obj.getOutput(name);
+            if output.isBusy(), error("statusMgr:Output:Busy","The output is busy."); end
+            obj.Finalizing = true;
+            cleanup = onCleanup(@() obj.finishFinalization());
+            [value,failure] = obj.finalizeEntry(name,action);
+            if ~isempty(failure), rethrow(failure); end
+        end
+        function finalizeAll(obj, action)
+            obj.assertActive();
+            names = obj.outputNames();
+            isWriter = false(size(names));
+            for k = 1:numel(names)
+                entry = obj.Outputs{names(k)};
+                output = entry.Output;
+                if isvalid(output) && output.isBusy()
+                    error("statusMgr:Output:Busy","Output '%s' is busy.",names(k));
+                end
+                isWriter(k) = isa(output,"statusMgr.output.TextWriter");
+            end
+            names = [names(isWriter),names(~isWriter)];
+            obj.Finalizing = true;
+            cleanup = onCleanup(@() obj.finishFinalization());
+            failure = [];
+            for k = 1:numel(names)
+                [~,cause] = obj.finalizeEntry(names(k),action);
+                failure = statusMgr.util.StatusManagerGroup.combine(failure,cause);
+            end
+            if ~isempty(failure), rethrow(failure); end
+        end
+        function [value,failure] = finalizeEntry(obj, name, action)
+            entry = obj.Outputs{name};
+            output = entry.Output;
+            failure = [];
+            value = [];
+            if isvalid(output)
+                try
+                    if action == "close" || (action == "remove" && entry.Owned)
+                        output.close();
+                    elseif action == "abort" || (action == "discard" && entry.Owned)
+                        output.abort();
+                    elseif isa(output,"statusMgr.internal.view.StatusViewInterface") ...
+                            && isequal(output.Stack,obj.Stack)
+                        output.close();
+                    end
+                    if isa(output,"statusMgr.output.TextWriter"), value = output.statistics(); end
+                catch cause
+                    failure = cause;
+                    obj.reportFailure(cause);
+                    try
+                        if entry.Owned, output.abort(); end
+                    catch cleanupFailure
+                        failure = addCause(failure,cleanupFailure);
+                    end
+                end
+                try
+                    if isa(output,"statusMgr.output.FileWriter"), output.setContext([]); end
+                    output.releaseOwner(obj);
+                    if entry.Owned, delete(output); end
+                catch cause
+                    failure = statusMgr.util.StatusManagerGroup.combine(failure,cause);
                 end
             end
+            obj.Outputs = remove(obj.Outputs,name);
         end
-
+        function finishFinalization(obj)
+            if isvalid(obj), obj.Finalizing = false; end
+        end
+        function reportFailure(obj, cause)
+            if ~isvalid(obj.Stack), return; end
+            try
+                current = obj.Stack.CurrentStatus;
+                if current.Type ~= statusMgr.StatusType.Error || ~isequal(current.Data,cause)
+                    obj.Stack.addError(cause);
+                end
+            catch
+                % A reporting failure must not replace the output failure.
+            end
+        end
     end
-
+    methods (Static, Hidden)
+        function scopedRemove(group, name, output)
+            if isvalid(group) && group.hasOutput(name) && isequal(group.getOutput(name),output)
+                group.removeOutput(name);
+            end
+        end
+    end
     methods (Static, Access = private)
-
-        function scopedRemove(group, view, doDelete)
-            % Teardown for addViewScoped's onCleanup. Detach the view from
-            % the group if the group is still alive, then honour the
-            % explicit Delete request regardless of the group's state.
-            if isvalid(group)
-                group.removeViews(Instance=view);
-            end
-            if doDelete && isvalid(view)
-                delete(view);
-            end
+        function failure = combine(failure, cause)
+            if isempty(cause), return; end
+            if isempty(failure), failure = cause; else, failure = addCause(failure,cause); end
         end
-
     end
-
 end

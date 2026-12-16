@@ -27,6 +27,10 @@ classdef FileLog < statusMgr.internal.view.StatusSinkViewBase
         MaxBytes (1,1) double {mustBePositive} = Inf
     end
 
+    properties (Access = private)
+        Writer = []
+    end
+
     methods
 
         function obj = FileLog(stack, nvp)
@@ -71,7 +75,7 @@ classdef FileLog < statusMgr.internal.view.StatusSinkViewBase
 
             logfile = fullfile(obj.LogFolder, obj.LogFilename);
             if isfile(logfile) && obj.Format == "text"
-                writelines("", logfile, WriteMode="append"); % blank-line separator
+                obj.appendText(obj.lineRecord(""));
             end
 
         end
@@ -80,9 +84,16 @@ classdef FileLog < statusMgr.internal.view.StatusSinkViewBase
             tf = true;
         end
 
+        function delete(obj)
+            obj.releaseWriter();
+        end
+
     end
 
     methods (Access = protected)
+        function clearDisplay(obj)
+            obj.releaseWriter();
+        end
         function displayStatus(obj, status, ~)
             arguments
                 obj (1,1) statusMgr.view.FileLog
@@ -105,9 +116,9 @@ classdef FileLog < statusMgr.internal.view.StatusSinkViewBase
                 case "json-lines"
                     line = obj.formatJsonLine(status);
             end
-            obj.rotateIfOversize(strlength(line) + 1); % +1 for newline
-            writelines(line, fullfile(obj.LogFolder, obj.LogFilename), ...
-                WriteMode="append");
+            record = obj.lineRecord(line);
+            obj.rotateIfOversize(numel(unicode2native(char(record),'UTF-8')));
+            obj.appendText(record);
         end
 
         function line = formatTextLine(obj, status)
@@ -180,5 +191,33 @@ classdef FileLog < statusMgr.internal.view.StatusSinkViewBase
         end
 
     end % methods
+
+    methods (Access = private)
+        function appendText(obj, text)
+            filename = fullfile(obj.LogFolder,obj.LogFilename);
+            if isempty(obj.Writer) || ~isvalid(obj.Writer) || obj.Writer.Filename ~= filename
+                obj.releaseWriter();
+                obj.Writer = statusMgr.output.FileWriter(filename);
+            end
+            try
+                obj.Writer.open("a");
+                obj.Writer.writeText(text);
+                obj.Writer.close();
+            catch cause
+                obj.releaseWriter();
+                rethrow(cause);
+            end
+        end
+        function releaseWriter(obj)
+            if ~isempty(obj.Writer) && isvalid(obj.Writer), delete(obj.Writer); end
+            obj.Writer = [];
+        end
+        function record = lineRecord(~, line)
+            ending = string(newline);
+            if ispc, ending = string(sprintf('\r\n')); end
+            record = string(line);
+            if ~endsWith(record,ending), record = record + ending; end
+        end
+    end
 
 end % classdef
